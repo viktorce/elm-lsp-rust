@@ -401,7 +401,7 @@ impl LanguageServer for ElmLanguageServer {
             return Ok(definition.map(GotoDefinitionResponse::Scalar));
         }
 
-        // A declaration of the file itself, then the first one of that name anywhere
+        // A declaration of the file itself, then module-aware lookup from this file
         let declared = self.documents.get(uri).and_then(|doc| {
             let symbol = doc.get_symbol_at_position(position)?;
             Some(Location::new(uri.clone(), symbol.definition_range))
@@ -409,9 +409,12 @@ impl LanguageServer for ElmLanguageServer {
         let location = declared.or_else(|| {
             let word = self.word_at(uri, position, false)?;
             let found = self.with_workspace(|workspace| {
-                Ok(workspace.find_definition(&word).map(|symbol| {
-                    Location::new(symbol.definition_uri.clone(), symbol.definition_range)
-                }))
+                let qualifier = workspace.qualifier_at(uri, position);
+                Ok(workspace
+                    .find_definition_from(uri, qualifier.as_deref(), &word)
+                    .map(|symbol| {
+                        Location::new(symbol.definition_uri.clone(), symbol.definition_range)
+                    }))
             });
             found.ok()?
         });

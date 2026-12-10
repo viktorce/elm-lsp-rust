@@ -1337,6 +1337,96 @@ impl Workspace {
             .or_else(|| self.external_symbols().get(name)?.first())
     }
 
+    /// The module or alias written before the name at `position` in the file
+    /// at `uri`, such as `Other` in `Other.helper` or `Page.Home` in
+    /// `Page.Home.Model`. `None` for a bare name or a position on the qualifier.
+    pub fn qualifier_at(&self, uri: &Url, position: Position) -> Option<String> {
+        let (tree, source) = self.parsed.get(uri.as_str())?;
+        let point = tree_sitter::Point::new(position.line as usize, position.character as usize);
+        let mut qid = tree.root_node().descendant_for_point_range(point, point)?;
+        while !matches!(qid.kind(), "value_qid" | "upper_case_qid") {
+            qid = qid.parent()?;
+        }
+        let name = qid.named_child(qid.named_child_count().checked_sub(1)?)?;
+        if point < name.start_position() || point > name.end_position() {
+            return None;
+        }
+        let written = source.get(qid.start_byte()..name.start_byte())?;
+        let qualifier = written.trim_end_matches('.');
+        (!qualifier.is_empty()).then(|| qualifier.to_string())
+    }
+
+    /// The symbol `name` declared by `module_name`, checking project symbols before packages.
+    pub(crate) fn definition_in_module(
+        &self,
+        module_name: &str,
+        name: &str,
+    ) -> Option<&GlobalSymbol> {
+        if let Some(sym) = self
+            .symbols
+            .get(name)
+            .and_then(|list| list.iter().find(|s| s.module_name == module_name))
+        {
+            return Some(sym);
+        }
+        let qualified = format!("{}.{}", module_name, name);
+        self.external_symbols().get(&qualified)?.first()
+    }
+
+    /// The definition that `name` means in the file at `uri`, respecting `qualifier`
+    /// (module name or import alias) and the file's own declarations and imports.
+    pub fn find_definition_from(
+        &self,
+        uri: &Url,
+        qualifier: Option<&str>,
+        name: &str,
+    ) -> Option<&GlobalSymbol> {
+        let current = uri
+            .to_file_path()
+            .ok()
+            .and_then(|path| self.find_module_by_path(&path));
+        if let Some(qualifier) = qualifier {
+            let target_module = current
+                .and_then(|m| {
+                    m.imports
+                        .iter()
+                        .find(|imp| {
+                            imp.alias.as_deref() == Some(qualifier) || imp.module_name == qualifier
+                        })
+                        .map(|imp| imp.module_name.as_str())
+                })
+                .unwrap_or(qualifier);
+            return self.definition_in_module(target_module, name);
+        }
+
+        if let Some(module) = current {
+            if let Some(sym) = self.definition_in_module(&module.module_name, name) {
+                return Some(sym);
+            }
+            for import in &module.imports {
+                if let ExposingInfo::Explicit(exposed) = &import.exposing {
+                    if exposed.iter().any(|e| {
+                        let base = e.trim_end_matches("(..)").trim();
+                        base == name
+                    }) {
+                        if let Some(sym) = self.definition_in_module(&import.module_name, name) {
+                            return Some(sym);
+                        }
+                    }
+                }
+            }
+            for import in &module.imports {
+                if matches!(import.exposing, ExposingInfo::All) {
+                    if let Some(sym) = self.definition_in_module(&import.module_name, name) {
+                        return Some(sym);
+                    }
+                }
+            }
+        }
+
+        self.find_definition(name)
+    }
+
     /// The project's symbols of this name, which can have its module in front
     pub fn get_symbols(&self, name: &str) -> Vec<GlobalSymbol> {
         let (module, name) = match name.rsplit_once('.') {
@@ -2931,5 +3021,41 @@ type Markdown = Markdown
         assert_eq!(report.code_examples, vec!["src/Other.elm:1"]);
         assert_eq!(report.comment_count, 2);
         assert_eq!(report.string_count, 1);
+    }
+
+    #[test]
+    fn test_find_definition_from_respects_qualifier_alias_exposing_and_own_module() {
+        let aaa = "module Aaa exposing (helper)\n\n\nhelper : String\nhelper =\n    \"aaa\"\n";
+        let other = "module Other exposing (helper)\n\n\nhelper : String\nhelper =\n    \"other\"\n";
+        let exposed = "module Exposed exposing (greet)\n\n\ngreet : String\ngreet =\n    \"hi\"\n";
+        let main = "module Main exposing (main)\n\nimport Exposed exposing (greet)\nimport Other as O\n\n\nhelper : String\nhelper =\n    \"own\"\n\n\nmain : String\nmain =\n    O.helper ++ helper ++ greet\n";
+        let (dir, workspace) = test_support::project(&[
+            ("Aaa.elm", aaa),
+            ("Other.elm", other),
+            ("Exposed.elm", exposed),
+            ("Main.elm", main),
+        ]);
+        let main_uri = test_support::uri_of(&dir, "Main.elm");
+
+        let q = workspace.qualifier_at(&main_uri, Position::new(13, 6));
+        assert_eq!(q.as_deref(), Some("O"));
+        let aliased = workspace
+            .find_definition_from(&main_uri, q.as_deref(), "helper")
+            .unwrap();
+        assert_eq!(aliased.module_name, "Other");
+
+        let own = workspace
+            .find_definition_from(&main_uri, None, "helper")
+            .unwrap();
+        assert_eq!(own.module_name, "Main");
+
+        let imp = workspace
+            .find_definition_from(&main_uri, None, "greet")
+            .unwrap();
+        assert_eq!(imp.module_name, "Exposed");
+
+        assert!(workspace
+            .find_definition_from(&main_uri, Some("Missing"), "helper")
+            .is_none());
     }
 }

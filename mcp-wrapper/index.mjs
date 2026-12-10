@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 /**
  * Minimal-context MCP wrapper for Rust Elm LSP.
- * Exposes 5 direct refactoring tools + 1 `elm_query` tool (or `elm_query` only with --read-only),
- * backed by tools.mjs, over stdio or streamable HTTP.
+ * Exposes 5 direct refactoring tools + read-only `elm_query` + `elm_edit`
+ * (or `elm_query` only with --read-only), backed by tools.mjs, over stdio or streamable HTTP.
  */
 
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
@@ -115,20 +115,25 @@ const DIRECT_TOOLS = [
 const ELM_QUERY_TOOL = {
   name: "elm_query",
   description:
-    "Elm LSP queries & file ops (0-indexed line/UTF-8 byte char): definition, references, symbols, diagnostics, format, code_actions, rename_file, move_file, notify_file_changed, erd, help(action?).",
-  inputSchema: QUERY_SCHEMA,
-  annotations: { destructiveHint: false },
-};
-
-const ELM_QUERY_READ_ONLY = {
-  name: "elm_query",
-  description:
-    "Elm LSP read-only: definition, references, symbols, diagnostics, code_actions, notify_file_changed, add_variant/remove_variant/remove_field(dry_run:true), help(action?).",
+    "Read-only Elm LSP queries (0-indexed line/UTF-8 byte char): definition, references, symbols, diagnostics, code_actions, notify_file_changed, help(action?).",
   inputSchema: QUERY_SCHEMA,
   annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
 };
 
-const DEFAULT_TOOLS = [...DIRECT_TOOLS, ELM_QUERY_TOOL];
+const READ_ONLY_QUERY_TOOL = {
+  ...ELM_QUERY_TOOL,
+  description:
+    "Read-only Elm LSP queries (0-indexed line/UTF-8 byte char): definition, references, symbols, diagnostics, code_actions, notify_file_changed, add_variant/remove_variant/remove_field(dry_run:true), help(action?).",
+};
+
+const ELM_EDIT_TOOL = {
+  name: "elm_edit",
+  description: "Other Elm file edits: format, apply_code_action, rename_file, move_file, erd, help(action?).",
+  inputSchema: QUERY_SCHEMA,
+  annotations: { destructiveHint: false },
+};
+
+const DEFAULT_TOOLS = [...DIRECT_TOOLS, ELM_QUERY_TOOL, ELM_EDIT_TOOL];
 const DIRECT_TOOL_ACTIONS = new Map(DIRECT_TOOLS.map((t) => [t.name, t.name.slice(4)]));
 
 const ACTION_HELP = {
@@ -374,7 +379,7 @@ function resolveToolCall(name, rawArgs) {
     if (!isObj) throw new McpError(ErrorCode.InvalidParams, `Arguments for '${name}' must be an object`);
     rawAction = directAction;
     p = rawArgs;
-  } else if (name === "elm_query" || name === "elm") {
+  } else if (name === "elm_query" || name === "elm_edit" || name === "elm") {
     if (!isObj) throw new McpError(ErrorCode.InvalidParams, "Arguments must be an object with an 'action' string");
     const { action, params, ...rest } = rawArgs;
     if (typeof action !== "string" || action.trim() === "") {
@@ -447,17 +452,20 @@ async function callsDone() {
 
 function createMcpServer({ readOnly }) {
   const server = new Server(
-    { name: "elr", version: "0.4.0" },
+    { name: "elr", version: "0.4.2" },
     { capabilities: { tools: {} }, instructions: readOnly ? INSTRUCTIONS_READ_ONLY : INSTRUCTIONS }
   );
 
   server.setRequestHandler(ListToolsRequestSchema, async () => ({
-    tools: readOnly ? [ELM_QUERY_READ_ONLY] : DEFAULT_TOOLS,
+    tools: readOnly ? [READ_ONLY_QUERY_TOOL] : DEFAULT_TOOLS,
   }));
 
   // Validate synchronously so two calls that arrive together take their turns in arrival order.
   server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
     try {
+      if (readOnly && params.name === "elm_edit") {
+        throw new McpError(ErrorCode.InvalidParams, 'Tool "elm_edit" is disabled in --read-only mode');
+      }
       const resolved = resolveToolCall(params.name, params.arguments);
       if (resolved.kind === "help") {
         return { content: [{ type: "text", text: formatHelp(resolved.p, readOnly) }] };
@@ -466,6 +474,12 @@ function createMcpServer({ readOnly }) {
       const { action, tool, schema, p } = resolved;
       if (readOnly && !tool.readOnly) {
         throw new McpError(ErrorCode.InvalidParams, `Action "${action}" is disabled in --read-only mode`);
+      }
+      if (params.name === "elm_query" && !tool.readOnly) {
+        throw new McpError(
+          ErrorCode.InvalidParams,
+          `Action "${action}" edits files; call elm_edit (or its direct tool) instead of read-only elm_query`
+        );
       }
 
       const mapped = mapToolArgs(tool, p);
@@ -678,7 +692,7 @@ async function main() {
 
   if (!existsSync(RUST_LSP_PATH)) {
     console.error(`Rust LSP binary not found at ${RUST_LSP_PATH}`);
-    console.error("Run scripts/setup.sh to build it");
+    console.error("Run node scripts/setup.mjs to build it");
     process.exit(1);
   }
 

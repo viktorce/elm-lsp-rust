@@ -1307,9 +1307,7 @@ test("a module is renamed and moved however its module line and its imports are 
   assert.deepEqual(await callTool(client, "elm_diagnostics", { file_path: at("Main.elm") }), { text: "No errors or warnings", isError: false });
 });
 
-// A definition is looked up by the bare name, and so are references. Until both go by the
-// module a name belongs to, this fails.
-test.todo("a definition is found in the module that a name is qualified with", async (t) => {
+test("a definition is found in the module that a name is qualified with", async (t) => {
   const project = copyFixture(t);
   const at = (name) => join(project, "src", name);
   // Three modules with a function called helper, and Main.elm calls the one of Other
@@ -2724,12 +2722,12 @@ test("--elm-projects-only with --http says why no server started", async (t) => 
 test("--elm-projects-only serves a project and a monorepo that holds one", async (t) => {
   const project = copyFixture(t);
   const inProject = await connect(t, { args: ["--elm-projects-only"], cwd: project });
-  assert.equal((await inProject.listTools()).tools.length, 6);
+  assert.equal((await inProject.listTools()).tools.length, 7);
 
   // elm.json one level down, as in repo/client/elm.json
   const monorepo = dirname(copyFixture(t, "client"));
   const inMonorepo = await connect(t, { args: ["--elm-projects-only"], cwd: monorepo });
-  assert.equal((await inMonorepo.listTools()).tools.length, 6);
+  assert.equal((await inMonorepo.listTools()).tools.length, 7);
 });
 
 test("every tool names the file whose project its call belongs to", () => {
@@ -2739,7 +2737,7 @@ test("every tool names the file whose project its call belongs to", () => {
   }
 });
 
-test("exposes 6 minimal tools within context budget, supports auto-locate, and handles help", async (t) => {
+test("exposes 7 minimal tools within context budget, enforces read-only elm_query, supports auto-locate, and handles help", async (t) => {
   const project = copyFixture(t);
   const client = await connect(t, { cwd: project });
   const listed = await client.listTools();
@@ -2747,14 +2745,23 @@ test("exposes 6 minimal tools within context budget, supports auto-locate, and h
 
   assert.deepEqual(
     listed.tools.map((tool) => tool.name),
-    ["elm_rename", "elm_move_function", "elm_add_variant", "elm_remove_variant", "elm_remove_field", "elm_query"]
+    ["elm_rename", "elm_move_function", "elm_add_variant", "elm_remove_variant", "elm_remove_field", "elm_query", "elm_edit"]
   );
   const instructions = client.getInstructions() || "";
   const totalBytes = Buffer.byteLength(json, "utf-8") + Buffer.byteLength(instructions, "utf-8");
-  assert.ok(totalBytes <= 2500, `tools/list + instructions too large: ${totalBytes} bytes`);
+  assert.ok(totalBytes <= 2900, `tools/list + instructions too large: ${totalBytes} bytes`);
   assert.doesNotMatch(json, /\$schema|additionalProperties|taskSupport/);
   assert.equal(listed.tools[0].annotations, undefined);
-  assert.deepEqual(listed.tools[5].annotations, { destructiveHint: false });
+  assert.deepEqual(listed.tools[5].annotations, { readOnlyHint: true, destructiveHint: false, openWorldHint: true });
+  assert.doesNotMatch(listed.tools[5].description, /dry_run/);
+  assert.deepEqual(listed.tools[6].annotations, { destructiveHint: false });
+
+  // Read-only elm_query refuses write actions and directs callers to elm_edit
+  const writeOnQuery = await callTool(client, "elm_query", { action: "format", file: join(project, "src/Types.elm") });
+  assert.equal(writeOnQuery.isError, true);
+  assert.match(writeOnQuery.text, /call elm_edit/);
+  const erdOnEdit = await callTool(client, "elm_edit", { action: "erd", file: join(project, "src/Types.elm"), type: "User" });
+  assert.equal(erdOnEdit.isError, false, erdOnEdit.text);
 
   const helpAll = await callTool(client, "elm_query", { action: "help" });
   assert.equal(helpAll.isError, false);
@@ -2868,6 +2875,7 @@ test("--read-only exposes only read-only elm_query and blocks write tools", asyn
   assert.equal(listed.length, 1);
   assert.equal(listed[0].name, "elm_query");
   assert.deepEqual(listed[0].annotations, { readOnlyHint: true, destructiveHint: false, openWorldHint: true });
+  assert.match(listed[0].description, /dry_run:true/);
 
   const directRename = await callTool(client, "elm_rename", {
     file: join(project, "src/Utils.elm"),
@@ -2876,6 +2884,13 @@ test("--read-only exposes only read-only elm_query and blocks write tools", asyn
   });
   assert.equal(directRename.isError, true);
   assert.match(directRename.text, /disabled in --read-only mode/);
+
+  const editInReadOnly = await callTool(client, "elm_edit", {
+    action: "format",
+    file: join(project, "src/Utils.elm"),
+  });
+  assert.equal(editInReadOnly.isError, true);
+  assert.match(editInReadOnly.text, /disabled in --read-only mode/);
 
   // A write action is refused before its arguments are checked
   const shortRename = await callTool(client, "elm_query", { action: "rename_function", params: { file: join(project, "src/Utils.elm") } });
