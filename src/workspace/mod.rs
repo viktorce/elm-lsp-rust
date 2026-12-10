@@ -13,6 +13,8 @@ use crate::document::ElmSymbol;
 use crate::field_inference::PackageCache;
 use crate::parser::{child_of_kind, range_of, ElmParser};
 
+mod bindings;
+mod code_actions;
 mod erd;
 mod field_operations;
 mod file_operations;
@@ -23,6 +25,8 @@ mod test_support;
 mod types;
 mod variant_operations;
 
+pub use bindings::LocalRename;
+pub use code_actions::CodeFix;
 pub use resolve::{Namespace, Target};
 pub use types::*;
 
@@ -378,6 +382,97 @@ pub struct ImportInfo {
 pub enum ExposingInfo {
     All,
     Explicit(Vec<String>),
+}
+
+/// The 11 implicit imports every Elm module receives by default.
+pub(super) fn default_import_infos() -> Vec<ImportInfo> {
+    let explicit = |items: &[&str]| {
+        ExposingInfo::Explicit(items.iter().map(|item| (*item).to_string()).collect())
+    };
+    let import = |module: &str, alias: Option<&str>, exposing| ImportInfo {
+        module_name: module.to_string(),
+        alias: alias.map(str::to_string),
+        exposing,
+    };
+    vec![
+        import("Basics", None, ExposingInfo::All),
+        import("List", None, explicit(&["List", "(::)"])),
+        import("Maybe", None, explicit(&["Maybe(..)"])),
+        import("Result", None, explicit(&["Result(..)"])),
+        import("String", None, explicit(&["String"])),
+        import("Char", None, explicit(&["Char"])),
+        import("Tuple", None, explicit(&[])),
+        import("Debug", None, explicit(&[])),
+        import("Platform", None, explicit(&["Program"])),
+        import("Platform.Cmd", Some("Cmd"), explicit(&["Cmd"])),
+        import("Platform.Sub", Some("Sub"), explicit(&["Sub"])),
+    ]
+}
+
+/// Names exposed unqualified by Elm's implicit default imports (`elm/core`),
+/// used as a fallback when `elm/core` is absent from the local package cache.
+pub(super) fn is_core_default_name(name: &str, namespace: Namespace) -> bool {
+    match namespace {
+        Namespace::Type => matches!(
+            name,
+            "Int"
+                | "Float"
+                | "Bool"
+                | "Order"
+                | "Never"
+                | "List"
+                | "Maybe"
+                | "Result"
+                | "String"
+                | "Char"
+                | "Program"
+                | "Cmd"
+                | "Sub"
+        ),
+        Namespace::Constructor => matches!(
+            name,
+            "True" | "False" | "LT" | "EQ" | "GT" | "Just" | "Nothing" | "Ok" | "Err"
+        ),
+        Namespace::Value => matches!(
+            name,
+            "toFloat"
+                | "round"
+                | "floor"
+                | "ceiling"
+                | "truncate"
+                | "max"
+                | "min"
+                | "compare"
+                | "not"
+                | "xor"
+                | "modBy"
+                | "remainderBy"
+                | "negate"
+                | "abs"
+                | "clamp"
+                | "sqrt"
+                | "logBase"
+                | "e"
+                | "pi"
+                | "cos"
+                | "sin"
+                | "tan"
+                | "acos"
+                | "asin"
+                | "atan"
+                | "atan2"
+                | "degrees"
+                | "radians"
+                | "turns"
+                | "toPolar"
+                | "fromPolar"
+                | "isNaN"
+                | "isInfinite"
+                | "identity"
+                | "always"
+                | "never"
+        ),
+    }
 }
 
 /// Global symbol entry in the index
@@ -1273,62 +1368,6 @@ impl Workspace {
         report
     }
 
-    /// The binding of the local variable that a pattern, a parameter or a
-    /// `let` binds at the position, and its uses. `None` where none is bound.
-    pub fn local_references(&self, uri: &Url, position: Position) -> Option<Vec<Location>> {
-        let (tree, source) = self.parsed.get(uri.as_str())?;
-        let point = tree_sitter::Point::new(position.line as usize, position.character as usize);
-        let binder = tree.root_node().descendant_for_point_range(point, point)?;
-        let mut scope = binder.parent()?;
-        match scope.kind() {
-            "lower_pattern" => {
-                while !matches!(
-                    scope.kind(),
-                    "case_of_branch"
-                        | "anonymous_function_expr"
-                        | "function_declaration_left"
-                        | "value_declaration"
-                ) {
-                    scope = scope.parent()?;
-                }
-                // A parameter belongs to its whole declaration, a pattern in a `let` to the `let`
-                if matches!(
-                    scope.kind(),
-                    "function_declaration_left" | "value_declaration"
-                ) {
-                    scope = scope.parent()?;
-                }
-            }
-            "function_declaration_left" => {
-                scope = scope.parent()?.parent()?;
-                if scope.kind() != "let_in_expr" {
-                    return None;
-                }
-            }
-            _ => return None,
-        }
-        let mut found = Vec::new();
-        identifiers(scope, source, &source[binder.byte_range()], &mut found);
-        found.retain(|node| {
-            node.parent().is_some_and(|parent| match parent.kind() {
-                "value_qid" => parent.child_count() == 1,
-                "record_base_identifier" => parent
-                    .parent()
-                    .is_some_and(|record| record.kind() == "record_expr"),
-                kind => matches!(
-                    kind,
-                    "lower_pattern" | "function_declaration_left" | "type_annotation"
-                ),
-            })
-        });
-        Some(
-            found
-                .into_iter()
-                .map(|node| Location::new(uri.clone(), range_of(node)))
-                .collect(),
-        )
-    }
-
     /// The first symbol of this name, of the project before the packages
     pub fn find_definition(&self, name: &str) -> Option<&GlobalSymbol> {
         self.symbols
@@ -1373,8 +1412,87 @@ impl Workspace {
         self.external_symbols().get(&qualified)?.first()
     }
 
+    /// Whether `module_name` exposes `name` (used by `ExposingInfo::All` imports
+    /// and scope-aware code actions).
+    pub(crate) fn module_exposes_name(
+        &self,
+        module_name: &str,
+        namespace: Namespace,
+        name: &str,
+    ) -> bool {
+        if let Some(module) = self.modules.get(module_name) {
+            let Ok(uri) = Url::from_file_path(&module.path) else {
+                return false;
+            };
+            let Some((tree, source)) = self.parsed.get(uri.as_str()) else {
+                return false;
+            };
+            let declared = resolve::Declared::of(tree.root_node(), source);
+            if !declared.has(namespace, name) {
+                return false;
+            }
+            return match &module.exposing {
+                ExposingInfo::All => true,
+                ExposingInfo::Explicit(items) => {
+                    self.exposing_list_includes(items, module_name, namespace, name)
+                }
+            };
+        }
+        // Package module: check external symbols index
+        let qualified = format!("{}.{}", module_name, name);
+        self.external_symbols().contains_key(&qualified)
+    }
+
+    /// Whether an explicit `exposing (...)` item list exposes `name` of `module_name`.
+    pub(crate) fn exposing_list_includes(
+        &self,
+        items: &[String],
+        module_name: &str,
+        namespace: Namespace,
+        name: &str,
+    ) -> bool {
+        let direct = items.iter().any(|entry| {
+            let entry = entry.trim();
+            entry == name || entry.strip_suffix("(..)").map(str::trim) == Some(name)
+        });
+        if direct {
+            return true;
+        }
+        if namespace == Namespace::Constructor {
+            // Check if a parent custom type is exposed as `Type(..)`
+            if let Some(module) = self.modules.get(module_name) {
+                if let Ok(uri) = Url::from_file_path(&module.path) {
+                    if let Some((tree, source)) = self.parsed.get(uri.as_str()) {
+                        let declared = resolve::Declared::of(tree.root_node(), source);
+                        if let Some(parent_type) = declared.type_of_variant(name) {
+                            return items.iter().any(|entry| {
+                                entry.trim().strip_suffix("(..)").map(str::trim)
+                                    == Some(parent_type)
+                            });
+                        }
+                    }
+                }
+            }
+            // Core variants exposed by default imports (`Maybe(..)`, `Result(..)`, `Bool(..)`, `Order(..)`)
+            let core_parent = match (module_name, name) {
+                ("Maybe", "Just" | "Nothing") => Some("Maybe"),
+                ("Result", "Ok" | "Err") => Some("Result"),
+                ("Basics", "True" | "False") => Some("Bool"),
+                ("Basics", "LT" | "EQ" | "GT") => Some("Order"),
+                _ => None,
+            };
+            if let Some(parent_type) = core_parent {
+                return items.iter().any(|entry| {
+                    entry.trim().strip_suffix("(..)").map(str::trim) == Some(parent_type)
+                });
+            }
+        }
+        false
+    }
+
     /// The definition that `name` means in the file at `uri`, respecting `qualifier`
-    /// (module name or import alias) and the file's own declarations and imports.
+    /// (module name or import alias), the file's own declarations, explicit imports,
+    /// and Elm's implicit default imports (`Basics`, `Maybe`, `Result`, `Cmd`, `Sub`, ...).
     pub fn find_definition_from(
         &self,
         uri: &Url,
@@ -1385,29 +1503,48 @@ impl Workspace {
             .to_file_path()
             .ok()
             .and_then(|path| self.find_module_by_path(&path));
+        let defaults = default_import_infos();
+        let imports: Vec<&ImportInfo> = current
+            .map(|m| m.imports.as_slice())
+            .unwrap_or(&[])
+            .iter()
+            .chain(&defaults)
+            .collect();
+
         if let Some(qualifier) = qualifier {
-            let target_module = current
-                .and_then(|m| {
-                    m.imports
-                        .iter()
-                        .find(|imp| {
-                            imp.alias.as_deref() == Some(qualifier) || imp.module_name == qualifier
-                        })
-                        .map(|imp| imp.module_name.as_str())
+            let matching: Vec<&str> = imports
+                .iter()
+                .filter(|imp| match &imp.alias {
+                    Some(alias) => alias == qualifier,
+                    None => imp.module_name == qualifier,
                 })
-                .unwrap_or(qualifier);
-            return self.definition_in_module(target_module, name);
+                .map(|imp| imp.module_name.as_str())
+                .collect();
+            for module in &matching {
+                if let Some(sym) = self.definition_in_module(module, name) {
+                    return Some(sym);
+                }
+            }
+            if matching.is_empty() {
+                return self.definition_in_module(qualifier, name);
+            }
+            return None;
         }
+
+        let namespaces: &[Namespace] = if name.starts_with(char::is_uppercase) {
+            &[Namespace::Type, Namespace::Constructor]
+        } else {
+            &[Namespace::Value]
+        };
 
         if let Some(module) = current {
             if let Some(sym) = self.definition_in_module(&module.module_name, name) {
                 return Some(sym);
             }
-            for import in &module.imports {
+            for import in &imports {
                 if let ExposingInfo::Explicit(exposed) = &import.exposing {
-                    if exposed.iter().any(|e| {
-                        let base = e.trim_end_matches("(..)").trim();
-                        base == name
+                    if namespaces.iter().any(|&ns| {
+                        self.exposing_list_includes(exposed, &import.module_name, ns, name)
                     }) {
                         if let Some(sym) = self.definition_in_module(&import.module_name, name) {
                             return Some(sym);
@@ -1415,15 +1552,26 @@ impl Workspace {
                     }
                 }
             }
-            for import in &module.imports {
-                if matches!(import.exposing, ExposingInfo::All) {
+            for import in &imports {
+                if matches!(import.exposing, ExposingInfo::All)
+                    && namespaces
+                        .iter()
+                        .any(|&ns| self.module_exposes_name(&import.module_name, ns, name))
+                {
                     if let Some(sym) = self.definition_in_module(&import.module_name, name) {
                         return Some(sym);
                     }
                 }
             }
+            return None;
         }
 
+        if namespaces
+            .iter()
+            .any(|&ns| is_core_default_name(name, ns))
+        {
+            return None;
+        }
         self.find_definition(name)
     }
 
@@ -1672,7 +1820,7 @@ mod tests {
         assert_eq!(compilers_for(&serde_json::Value::Null), ["elm", "lamdera"]);
     }
 
-    fn create_test_workspace() -> (TempDir, Workspace) {
+    pub(super) fn create_test_workspace() -> (TempDir, Workspace) {
         let temp_dir = TempDir::new().unwrap();
         let src_dir = temp_dir.path().join("src");
         fs::create_dir_all(&src_dir).unwrap();
@@ -3057,5 +3205,28 @@ type Markdown = Markdown
         assert!(workspace
             .find_definition_from(&main_uri, Some("Missing"), "helper")
             .is_none());
+
+        // A bare core default (`identity`) does not fall back to an unrelated project module,
+        // and an `exposing (..)` import skips unexposed private helpers.
+        let unimported = "module Unimported exposing (identity)\n\n\nidentity : a -> a\nidentity x =\n    x\n";
+        let inner = "module Inner exposing (publicFn)\n\n\npublicFn : Int\npublicFn =\n    1\n\n\nstep : Int\nstep =\n    2\n";
+        let outer = "module Outer exposing (step)\n\n\nstep : Int\nstep =\n    3\n";
+        let consumer = "module Consumer exposing (x)\n\nimport Inner exposing (..)\nimport Outer exposing (..)\n\n\nx : Int\nx =\n    identity step\n";
+        let (dir2, ws2) = test_support::project(&[
+            ("Unimported.elm", unimported),
+            ("Inner.elm", inner),
+            ("Outer.elm", outer),
+            ("Consumer.elm", consumer),
+        ]);
+        let consumer_uri = test_support::uri_of(&dir2, "Consumer.elm");
+        // Bare `identity` never jumps to unimported `Unimported.identity`
+        assert!(ws2
+            .find_definition_from(&consumer_uri, None, "identity")
+            .is_none_or(|sym| sym.module_name == "Basics"));
+        // Bare `step` resolves to `Outer` (which exposes `step`), not `Inner` (where `step` is private)
+        let step = ws2
+            .find_definition_from(&consumer_uri, None, "step")
+            .expect("step from Outer");
+        assert_eq!(step.module_name, "Outer");
     }
 }

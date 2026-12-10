@@ -137,6 +137,20 @@ impl Declared {
             Namespace::Constructor => self.constructors.contains(name),
         }
     }
+
+    pub(super) fn is_record_alias(&self, name: &str) -> bool {
+        self.record_aliases.contains(name)
+    }
+
+    pub(super) fn type_of_variant(&self, variant: &str) -> Option<&str> {
+        self.constructors_of
+            .iter()
+            .find(|(type_name, constructors)| {
+                !self.record_aliases.contains(*type_name)
+                    && constructors.iter().any(|c| c == variant)
+            })
+            .map(|(type_name, _)| type_name.as_str())
+    }
 }
 
 /// True for `type alias A = { ... }`, which makes a constructor `A`. An

@@ -452,7 +452,7 @@ async function callsDone() {
 
 function createMcpServer({ readOnly }) {
   const server = new Server(
-    { name: "elr", version: "0.4.2" },
+    { name: "elr", version: "0.4.3" },
     { capabilities: { tools: {} }, instructions: readOnly ? INSTRUCTIONS_READ_ONLY : INSTRUCTIONS }
   );
 

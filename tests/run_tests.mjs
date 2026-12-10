@@ -8,7 +8,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { spawnSync } from "child_process";
-import { readdirSync, readFileSync } from "fs";
+import { readdirSync, readFileSync, writeFileSync } from "fs";
 import { join } from "path";
 import { callTool, connect, copyFixture, REPO } from "./support.mjs";
 
@@ -17,8 +17,9 @@ import { callTool, connect, copyFixture, REPO } from "./support.mjs";
  * the text of each file before and after, and a check that the project
  * compiles with that file.
  */
-async function callOnCopy(t, fixture, tool, file, args) {
+async function callOnCopy(t, fixture, tool, file, args, before) {
   const project = copyFixture(t, "project", fixture);
+  if (before) before(project);
   const client = await connect(t, { cwd: project });
   const { text } = await callTool(client, tool, { file_path: join(project, "src", file), ...args });
   return {
@@ -26,7 +27,8 @@ async function callOnCopy(t, fixture, tool, file, args) {
     read: (path) => readFileSync(join(project, "src", path), "utf-8"),
     original: (path) => readFileSync(join(REPO, "tests", fixture, "src", path), "utf-8"),
     assertCompiles() {
-      const { status, stderr } = spawnSync("elm", ["make", "src/Main.elm", `src/${file}`, "--output=/dev/null"], { cwd: project, encoding: "utf-8" });
+      const files = [...new Set(["src/Main.elm", `src/${file}`])];
+      const { status, stderr } = spawnSync("elm", ["make", ...files, "--output=/dev/null"], { cwd: project, encoding: "utf-8" });
       assert.equal(status, 0, stderr);
     },
   };
@@ -208,15 +210,20 @@ test("add variant: to a type without a case, and to one whose cases get a branch
 });
 
 test("code actions: the list, one that is applied, and one that is not on it", async (t) => {
-  // The call of formatName in Main.elm
+  // Remove `formatName` from Main.elm's import so it is genuinely missing, then request actions on its call
+  const missingFormatName = (project) => {
+    const main = join(project, "src", "Main.elm");
+    writeFileSync(main, readFileSync(main, "utf-8").replace("import Utils exposing (formatName, greet)", "import Utils exposing (greet)"));
+  };
   const here = { start_line: 50, start_char: 36, end_line: 50, end_char: 36 };
-  const listed = await callOnCopy(t, "fixture", "elm_code_actions", "Main.elm", here);
+  const listed = await callOnCopy(t, "fixture", "elm_code_actions", "Main.elm", here, missingFormatName);
   assertContains(listed.answer, "Available code actions:\n- Import formatName from Utils");
 
-  const applied = await callOnCopy(t, "fixture", "elm_apply_code_action", "Main.elm", { ...here, action_title: "Import formatName from Utils" });
+  const applied = await callOnCopy(t, "fixture", "elm_apply_code_action", "Main.elm", { ...here, action_title: "Import formatName from Utils" }, missingFormatName);
   assertContains(applied.answer, 'Applied "Import formatName from Utils":\n');
-  assertContains(applied.read("Main.elm"), "\n\nimport Utils exposing (formatName)\nimport Browser\n");
+  assertContains(applied.read("Main.elm"), "import Utils exposing (greet, formatName)\n");
+  applied.assertCompiles();
 
-  const unknown = await callOnCopy(t, "fixture", "elm_apply_code_action", "Main.elm", { ...here, action_title: "Nothing" });
+  const unknown = await callOnCopy(t, "fixture", "elm_apply_code_action", "Main.elm", { ...here, action_title: "Nothing" }, missingFormatName);
   assertContains(unknown.answer, 'Action "Nothing" not found. Available: Import formatName from Utils');
 });
