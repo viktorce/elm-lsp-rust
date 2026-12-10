@@ -104,12 +104,24 @@ export async function connect(t, { args = [], cwd, env, server = SERVER } = {}) 
   return client;
 }
 
-const MCP_TOOLS = new Set(["elm_rename", "elm_move_function", "elm_add_variant", "elm_remove_variant", "elm_remove_field", "elm_query", "elm"]);
+const MCP_TOOLS = new Set(["elm_rename", "elm_move_function", "elm_add_variant", "elm_remove_variant", "elm_remove_field", "elm_query", "elm_edit", "elm"]);
+const READ_ONLY_LEGACY = new Set([
+  "elm_definition",
+  "elm_references",
+  "elm_symbols",
+  "elm_diagnostics",
+  "elm_code_actions",
+  "elm_notify_file_changed",
+  "elm_prepare_add_variant",
+  "elm_prepare_remove_variant",
+  "elm_prepare_remove_field",
+]);
 
 export async function callTool(client, name, args) {
+  const dispatcher = READ_ONLY_LEGACY.has(name) ? "elm_query" : "elm_edit";
   const payload = MCP_TOOLS.has(name)
     ? { name, arguments: args }
-    : { name: "elm_query", arguments: { action: name, ...(args !== undefined && { params: args }) } };
+    : { name: dispatcher, arguments: { action: name, ...(args !== undefined && { params: args }) } };
   const result = await client.callTool(payload);
   return { text: result.content?.[0]?.text ?? "", isError: result.isError === true };
 }

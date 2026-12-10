@@ -139,6 +139,9 @@ impl ErdResult {
 // ERD Generation Methods for Workspace
 // ============================================================================
 
+/// Resolved ERD entity target: defining URI, module name, and record fields
+type ErdTarget = (Url, String, Vec<(String, String)>);
+
 impl Workspace {
     /// Generate an ERD for a given type name
     pub fn generate_erd(&self, type_name: &str, file_uri: &Url) -> Result<ErdResult, String> {
@@ -149,14 +152,20 @@ impl Workspace {
         // Find the starting module from the file URI
         let starting_module = self.get_module_name_from_uri(file_uri);
 
-        // Start recursive collection
-        self.collect_erd_entities(
-            type_name,
-            &starting_module,
-            &mut visited,
-            &mut entities,
-            &mut relationships,
-        );
+        // Resolve the starting entity from file_uri, falling back to module_hint scan
+        if let Some((entity_uri, module_name, fields)) =
+            self.resolve_erd_type(file_uri, type_name, true)
+        {
+            self.collect_erd_entities(
+                &entity_uri,
+                &module_name,
+                type_name,
+                fields,
+                &mut visited,
+                &mut entities,
+                &mut relationships,
+            );
+        }
 
         if entities.is_empty() {
             return Err(format!(
@@ -173,51 +182,76 @@ impl Workspace {
     }
 
     /// Recursively collect ERD entities and relationships
+    #[allow(clippy::too_many_arguments)]
     fn collect_erd_entities(
         &self,
+        entity_uri: &Url,
+        module_name: &str,
         type_name: &str,
-        module_hint: &str,
+        fields: Vec<(String, String)>,
         visited: &mut HashSet<String>,
         entities: &mut Vec<ErdEntity>,
         relationships: &mut Vec<ErdRelationship>,
     ) {
-        // Create qualified name for tracking
-        let qualified_name = format!("{}.{}", module_hint, type_name);
-
-        // Skip types that are never entities, and those already visited
+        let qualified_name = format!("{}.{}", module_name, type_name);
         if self.is_erd_scalar_type(type_name) || !visited.insert(qualified_name) {
             return;
         }
 
-        // Find the type alias across all modules
-        if let Some((module_name, fields)) = self.find_type_alias_fields(type_name, module_hint) {
-            entities.push(ErdEntity {
-                name: type_name.to_string(),
-                fields: fields.clone(),
-            });
+        entities.push(ErdEntity {
+            name: type_name.to_string(),
+            fields: fields.clone(),
+        });
 
-            // Process each field for relationships
-            for (field_name, field_type_str) in &fields {
-                self.process_erd_field(
-                    type_name,
-                    field_name,
-                    field_type_str,
-                    &module_name,
-                    visited,
-                    entities,
-                    relationships,
-                );
-            }
+        for (field_name, field_type_str) in &fields {
+            self.process_erd_field(
+                entity_uri,
+                type_name,
+                field_name,
+                field_type_str,
+                visited,
+                entities,
+                relationships,
+            );
         }
     }
 
-    /// Find a type (alias or custom type with record) and return its fields
-    fn find_type_alias_fields(
+    /// Resolve a written type name (`Event` or `Group.Event`) using the imports
+    /// of `from_uri`, returning its defining URI, module name, and record fields.
+    /// When `anywhere` is true (root lookup or `Id XxxId` foreign keys), falls
+    /// back to scanning all project modules if imports do not name it directly.
+    fn resolve_erd_type(
         &self,
-        type_name: &str,
-        module_hint: &str,
-    ) -> Option<(String, Vec<(String, String)>)> {
-        // The hinted module first, then all of them
+        from_uri: &Url,
+        written: &str,
+        anywhere: bool,
+    ) -> Option<ErdTarget> {
+        let (qualifier, type_name) = match written.rsplit_once('.') {
+            Some((q, name)) => (Some(q), name),
+            None => (None, written),
+        };
+        if self.is_erd_scalar_type(type_name) {
+            return None;
+        }
+
+        // First: resolve via `from_uri`'s own module & imports
+        if let Some(sym) = self.find_definition_from(from_uri, qualifier, type_name) {
+            if let Some((tree, source)) = self.parsed.get(sym.definition_uri.as_str()) {
+                if let Some(fields) = self.find_type_fields_in_tree(tree, source, type_name) {
+                    return Some((sym.definition_uri.clone(), sym.module_name.clone(), fields));
+                }
+            }
+            if !anywhere {
+                return None;
+            }
+        }
+
+        if !anywhere || qualifier.is_some() {
+            return None;
+        }
+
+        // Fallback for `Id XxxId` or root lookup: prefer the file's module, then all modules
+        let module_hint = self.get_module_name_from_uri(from_uri);
         let nested = format!(".{}", module_hint);
         self.modules
             .values()
@@ -229,7 +263,7 @@ impl Workspace {
                 let uri = Url::from_file_path(&module.path).ok()?;
                 let (tree, source) = self.parsed.get(uri.as_str())?;
                 let fields = self.find_type_fields_in_tree(tree, source, type_name)?;
-                Some((module.module_name.clone(), fields))
+                Some((uri, module.module_name.clone(), fields))
             })
     }
 
@@ -290,39 +324,52 @@ impl Workspace {
         None
     }
 
-    /// Process a field type for ERD relationships
+    /// Process a field type for ERD relationships using the parent module's imports
     #[allow(clippy::too_many_arguments)]
     fn process_erd_field(
         &self,
+        parent_uri: &Url,
         parent_type: &str,
         field_name: &str,
         field_type_str: &str,
-        current_module: &str,
         visited: &mut HashSet<String>,
         entities: &mut Vec<ErdEntity>,
         relationships: &mut Vec<ErdRelationship>,
     ) {
-        // Detect container and cardinality
         let (cardinality, inner_type) = self.detect_erd_cardinality(field_type_str);
 
-        // Check for Id foreign key pattern: "Id XxxId" -> relationship to "Xxx"
-        let target = match self.extract_id_fk_target(&inner_type) {
+        let (written, anywhere) = match self.extract_id_fk_target(&inner_type) {
             // Skip self-references via "id" field (primary key, not FK)
             Some(target) if field_name == "id" && target == parent_type => return,
-            Some(target) => target,
+            Some(target) => (target, true),
             None => match Self::extract_erd_entity_type(&inner_type) {
-                Some(name) if !self.is_erd_scalar_type(&name) => name,
-                _ => return,
+                Some(written) => (written, false),
+                None => return,
             },
         };
 
+        let Some((target_uri, target_module, target_fields)) =
+            self.resolve_erd_type(parent_uri, &written, anywhere)
+        else {
+            return;
+        };
+        let target_name = written.rsplit('.').next().unwrap_or(&written);
+
         relationships.push(ErdRelationship {
             from: parent_type.to_string(),
-            to: target.clone(),
+            to: target_name.to_string(),
             field_name: field_name.to_string(),
             cardinality,
         });
-        self.collect_erd_entities(&target, current_module, visited, entities, relationships);
+        self.collect_erd_entities(
+            &target_uri,
+            &target_module,
+            target_name,
+            target_fields,
+            visited,
+            entities,
+            relationships,
+        );
     }
 
     /// Extract FK target from "Id XxxId" pattern -> "Xxx"
@@ -453,9 +500,9 @@ impl Workspace {
         // Handle qualified names like "Group.Event"
         let type_name = first_word.rsplit('.').next()?;
 
-        // Must start with uppercase (Elm type convention)
+        // Must start with uppercase (Elm type convention); keep module qualifier when written
         if type_name.chars().next()?.is_uppercase() {
-            Some(type_name.to_string())
+            Some(first_word.to_string())
         } else {
             None
         }
@@ -503,5 +550,30 @@ impl Workspace {
                 | "MaxAttendees"
                 | "Untrusted"
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::test_support::{project, uri_of};
+
+    #[test]
+    fn erd_follows_module_imports_when_two_modules_declare_same_type() {
+        let alpha = "module Alpha exposing (Item)\n\n\ntype alias Item =\n    { wrongField : Int }\n";
+        let beta = "module Beta exposing (Item)\n\n\ntype alias Item =\n    { rightField : String }\n";
+        let model = "module Model exposing (Root)\n\nimport Beta as B\n\n\ntype alias Root =\n    { item : B.Item }\n";
+        let (dir, workspace) = project(&[
+            ("Alpha.elm", alpha),
+            ("Beta.elm", beta),
+            ("Model.elm", model),
+        ]);
+        let erd = workspace
+            .generate_erd("Root", &uri_of(&dir, "Model.elm"))
+            .unwrap();
+        let item = erd.entities.iter().find(|e| e.name == "Item").unwrap();
+        assert_eq!(
+            item.fields,
+            vec![("rightField".to_string(), "String".to_string())]
+        );
     }
 }

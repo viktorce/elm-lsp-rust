@@ -11,7 +11,7 @@ It is a stdio MCP server, so a harness with an MCP client can register it. [docs
 ```bash
 git clone https://github.com/CharlonTank/elm-lsp-rust
 cd elm-lsp-rust
-scripts/setup.sh                            # builds the language server (needs cargo and Node.js 18+)
+node scripts/setup.mjs                      # builds the language server (needs cargo and Node.js 18+)
 node mcp-wrapper/cli.mjs doctor             # checks the installation
 node mcp-wrapper/cli.mjs config             # lists the harnesses
 node mcp-wrapper/cli.mjs config <harness>   # prints where your harness keeps its MCP servers and the entry to add
@@ -61,14 +61,14 @@ Then restart Claude Code.
 │  .claude-plugin/plugin.json ─► Plugin metadata                  │
 │  src/                       ─► Rust LSP server                  │
 │  mcp-wrapper/               ─► MCP server (bridges MCP↔LSP)     │
-│  scripts/setup.sh           ─► Builds Rust binary on install    │
+│  scripts/setup.mjs          ─► Builds Rust binary on install    │
 └─────────────────────────────────────────────────────────────────┘
 ```
 
 When you install via the marketplace:
 1. Claude Code fetches plugin metadata from `elm-lsp-plugin/marketplace.json`
 2. The marketplace points to this repository (`elm-lsp-rust`)
-3. Claude Code clones this repo and runs `scripts/setup.sh` to build the Rust binary
+3. Claude Code clones this repo and runs `node scripts/setup.mjs` to build the Rust binary
 4. The MCP wrapper (`mcp-wrapper/index.mjs`) becomes available as the MCP server `elr`, whose tools Claude Code names `mcp__plugin_elm-lsp-rust_elr__elm_definition` and so on
 
 The plugin starts the server with `--elm-projects-only`, so its tools appear only in sessions opened in an Elm project.
@@ -91,12 +91,12 @@ Append these to the arguments of `mcp-wrapper/index.mjs` in your harness's confi
 
 | Option | Effect |
 |--------|--------|
-| `--read-only` | Offers only the read-only `elm_query` tool (sets `readOnlyHint: true`) |
+| `--read-only` | Offers only the read-only `elm_query` tool (`readOnlyHint: true`) |
 | `--project-tools` | Takes the compiler and `elm-format` from a project's `node_modules/.bin` when they are there. Only for projects you trust |
 | `--elm-projects-only` | Exits at once unless the working directory, or a direct child of it, holds an `elm.json`. The harness then lists the server as not connected |
 | `--http`, `--host`, `--port` | Serves over HTTP instead of stdio, see [Shared MCP server](#shared-mcp-server-manual-http). `--host` and `--port` need `--http` |
 
-The MCP server exposes 6 minimal tools (`elm_rename`, `elm_move_function`, `elm_add_variant`, `elm_remove_variant`, `elm_remove_field`, and `elm_query`) instead of 22 verbose schemas, cutting upfront context from ~6,290 tokens to ~608 tokens (-90.3%). The refactoring tools auto-locate declarations via the Rust tree-sitter AST (accepting `type` to disambiguate record fields/variants) and pre-warm the language server at startup. With `--read-only`, only `elm_query` is listed with `readOnlyHint: true` (~146 tokens) and write actions are refused; `diagnostics` still runs the compiler, which writes `elm-stuff/` and fetches missing packages. All 22 underlying tools remain available directly through `mcp-wrapper/cli.mjs`.
+The MCP server exposes 7 minimal tools (`elm_rename`, `elm_move_function`, `elm_add_variant`, `elm_remove_variant`, `elm_remove_field`, `elm_query`, and `elm_edit`) instead of 22 verbose schemas, cutting upfront context from ~6,290 tokens to ~702 tokens (-88.8%). The refactoring tools auto-locate declarations via the Rust tree-sitter AST (accepting `type` to disambiguate record fields/variants) and pre-warm the language server at startup. `elm_query` is strictly read-only (`readOnlyHint: true`) for `definition`, `references`, `symbols`, `diagnostics`, `code_actions`, `notify_file_changed`, and `help`, while `elm_edit` handles file-writing actions (`format`, `apply_code_action`, `rename_file`, `move_file`, `erd`). With `--read-only`, only `elm_query` is listed (~154 tokens) and write tools are refused; `diagnostics` still runs the compiler, which writes `elm-stuff/` and fetches missing packages. All 22 underlying tools remain available directly through `mcp-wrapper/cli.mjs`.
 
 Diagnostics build a Lamdera project with `lamdera` and any other project with `elm`. The compiler and `elm-format` are found on `PATH`. With `--project-tools`, a copy in the project's `node_modules/.bin` wins, so a project gets the versions it pins. That also lets a repository choose the program these tools run, and a harness may call `elm_diagnostics` without asking first. Turn it on only for code you trust.
 
@@ -195,7 +195,7 @@ cargo build --release --locked
 Run one MCP server yourself and point multiple sessions to it.
 
 ```bash
-/path/to/elm-lsp-rust/scripts/setup.sh
+node /path/to/elm-lsp-rust/scripts/setup.mjs
 node /path/to/elm-lsp-rust/mcp-wrapper/index.mjs --http --host 127.0.0.1 --port 3333
 ```
 
@@ -243,7 +243,7 @@ elm-lsp-rust/
 │   └── harnesses.mjs      # Registration for each harness
 ├── docs/                 # Harness configuration, agent install guide
 ├── scripts/
-│   └── setup.sh          # Builds the language server
+│   └── setup.mjs         # Builds the language server
 ├── skills/               # Agent skill
 ├── benchmarks/           # Agent refactorings with the server and without it
 └── tests/                # Test suites
