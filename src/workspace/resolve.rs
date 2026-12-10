@@ -514,7 +514,7 @@ impl Workspace {
         let Some(own) = declared.get(module) else {
             let qualified = format!("{}.{}", module, name);
             return self
-                .external_symbols
+                .external_symbols()
                 .get(&qualified)
                 .is_some_and(|symbols| {
                     symbols.iter().any(|symbol| match namespace {

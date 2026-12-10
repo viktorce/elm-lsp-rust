@@ -2796,7 +2796,8 @@ test("exposes 6 minimal tools within context budget, supports auto-locate, and h
     type: "First",
   });
   assert.equal(disambigField.isError, false, disambigField.text);
-  assert.match(disambigField.text, /Untouched "count" in Elm files: \d+ other-symbol \([^)]*src\/TwoRecords\.elm:7[^)]*\); 1 comment \(intentionally kept\)/);
+  assert.match(disambigField.text, /Untouched "count" in Elm files: \d+ unrelated symbol\(s\) in other scopes \(intentionally kept\); 1 comment\(s\) \(intentionally kept\)/);
+  assert.doesNotMatch(disambigField.text, /src\/TwoRecords\.elm:7/);
   assert.match(readFileSync(recs, "utf-8"), /\{ total : Int \}/);
   assert.match(readFileSync(recs, "utf-8"), /\{ count : String \}/);
 

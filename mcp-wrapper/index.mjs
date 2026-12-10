@@ -46,7 +46,7 @@ const QUERY_SCHEMA = {
 const INSTRUCTIONS =
   "Call elm_rename, elm_move_function, elm_add_variant, elm_remove_variant, or elm_remove_field as your FIRST tool call for any Elm refactoring (do NOT Read, Grep, or run Bash first). " +
   "Pass abs paths (plus `type` for record fields/variants); one call updates all Elm files project-wide (type-aware fields, exposing lists, imports, callers, case branches, Debug.todo). " +
-  "Then verify with the compiler only; never edit comments, strings, or non-Elm files.";
+  "Then skip git diff/grep; run the compiler once and stop if it passes. Never edit comments, strings, or non-Elm files.";
 
 const INSTRUCTIONS_READ_ONLY =
   "Elm LSP read-only (abs paths, 0-indexed line/UTF-8 byte char). " +

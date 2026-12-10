@@ -54,7 +54,7 @@ impl Workspace {
         }
 
         let removal = self.with_project_modules(|modules, dirs| {
-            remove_field(modules, dirs, uri.as_str(), point)
+            remove_field(modules, dirs, Some(&self.package_cache), uri.as_str(), point)
         })?;
         Some(removal.map(|removal| {
             let usages = self.removal_usages(&field_name, &removal);
@@ -87,6 +87,67 @@ impl Workspace {
                 usages.push(FieldUsage {
                     uri: edit.uri.clone(),
                     usage_type,
+                    range,
+                    replacement,
+                });
+            }
+        }
+        if let Some(at) = removal
+            .constructor_fields
+            .iter()
+            .position(|name| name == field_name)
+        {
+            for edit in &removal.constructor_calls {
+                let Some((tree, source)) = self.parsed.get(&edit.uri) else {
+                    continue;
+                };
+                let start = tree_sitter::Point::new(
+                    edit.range.start.line as usize,
+                    edit.range.start.character as usize,
+                );
+                let Some(constructor) = tree
+                    .root_node()
+                    .descendant_for_point_range(start, start)
+                    .and_then(|node| {
+                        std::iter::successors(Some(node), |n| n.parent())
+                            .find(|n| n.kind() == "value_expr")
+                    })
+                else {
+                    continue;
+                };
+                let call = constructor.parent().filter(|call| {
+                    call.kind() == "function_call_expr"
+                        && call.child_by_field_name("target") == Some(constructor)
+                });
+                let arguments: Vec<tree_sitter::Node> = call
+                    .map(|call| {
+                        let mut cursor = call.walk();
+                        call.children_by_field_name("arg", &mut cursor).collect()
+                    })
+                    .unwrap_or_default();
+                let (range, replacement) = match arguments.get(at) {
+                    Some(argument) => {
+                        let before = at.checked_sub(1).map_or(constructor, |idx| arguments[idx]);
+                        (
+                            Range {
+                                start: range_of(before).end,
+                                end: range_of(*argument).end,
+                            },
+                            String::new(),
+                        )
+                    }
+                    None => (
+                        range_of(constructor),
+                        leaving_argument(
+                            &source[constructor.byte_range()],
+                            &removal.constructor_fields[..at],
+                            source,
+                        ),
+                    ),
+                };
+                usages.push(FieldUsage {
+                    uri: edit.uri.clone(),
+                    usage_type: FieldUsageType::ConstructorUse,
                     range,
                     replacement,
                 });
@@ -165,6 +226,13 @@ impl Workspace {
                 parts.push(what.replace("{}", &count(usage_type).to_string()));
             }
         }
+        if count(FieldUsageType::ConstructorUse) > 0 {
+            parts.push(format!(
+                "took the field's argument out of {} use(s) of the {} constructor",
+                count(FieldUsageType::ConstructorUse),
+                type_name
+            ));
+        }
 
         Ok((parts.join(", "), changes))
     }
@@ -237,7 +305,14 @@ impl Workspace {
     ) -> Option<Result<Vec<Location>, String>> {
         let point = tree_sitter::Point::new(position.line as usize, position.character as usize);
         let plan = self.with_project_modules(|modules, dirs| {
-            rename_field(modules, dirs, uri.as_str(), point, new_name)
+            rename_field(
+                modules,
+                dirs,
+                Some(&self.package_cache),
+                uri.as_str(),
+                point,
+                new_name,
+            )
         })?;
         Some(plan.map(locations))
     }
@@ -253,7 +328,7 @@ impl Workspace {
     ) -> Option<Result<Vec<Location>, String>> {
         let point = tree_sitter::Point::new(position.line as usize, position.character as usize);
         let found = self.with_project_modules(|modules, dirs| {
-            field_references(modules, dirs, uri.as_str(), point)
+            field_references(modules, dirs, Some(&self.package_cache), uri.as_str(), point)
         })?;
         Some(found.map(locations))
     }
@@ -268,7 +343,13 @@ impl Workspace {
             .map(|(uri, (tree, source))| SourceModule { uri, source, tree })
             .collect();
         let point = tree_sitter::Point::new(position.line as usize, position.character as usize);
-        let found = field_definition(&modules, &self.package_dirs(), uri.as_str(), point)?;
+        let found = field_definition(
+            &modules,
+            &self.package_dirs(),
+            Some(&self.package_cache),
+            uri.as_str(),
+            point,
+        )?;
         Some(Location::new(Url::parse(&found.uri).ok()?, found.range))
     }
 }
@@ -331,6 +412,36 @@ fn type_variable_left_unused(node: tree_sitter::Node, source: &str) -> Option<St
 fn contains(outer: &Range, inner: &Range) -> bool {
     let key = |p: &Position| (p.line, p.character);
     key(&outer.start) <= key(&inner.start) && key(&inner.end) <= key(&outer.end)
+}
+
+/// A function that takes the arguments of the record constructor `constructor`
+/// up to the removed field's, then that one, which it discards:
+/// `(\_ -> Sketch)` or `(\document _ -> Sketch document)`.
+fn leaving_argument(constructor: &str, before: &[String], content: &str) -> String {
+    let mut names: Vec<String> = Vec::new();
+    for field in before {
+        let name = std::iter::once(field.clone())
+            .chain((2..).map(|number| format!("{field}{number}")))
+            .find(|name| !holds_name(content, name) && !names.contains(name))
+            .unwrap_or_default();
+        names.push(name);
+    }
+    if names.is_empty() {
+        return format!("(\\_ -> {constructor})");
+    }
+    let names = names.join(" ");
+    format!("(\\{names} _ -> {constructor} {names})")
+}
+
+/// Whether `content` holds `name` other than as part of a longer identifier or
+/// behind a dot (`.name`, `record.name`, `Module.name`), which no lambda variable shadows.
+fn holds_name(content: &str, name: &str) -> bool {
+    let in_name = |c: char| c.is_alphanumeric() || c == '_';
+    content.match_indices(name).any(|(at, _)| {
+        let before = content[..at].chars().next_back();
+        let after = content[at + name.len()..].chars().next();
+        !before.is_some_and(|c| in_name(c) || c == '.') && !after.is_some_and(in_name)
+    })
 }
 
 /// What removing the field does at the identifier `node`: the kind of use,
@@ -529,5 +640,103 @@ missing record =
         // their titles for one field. Each use above has its own definition.
         let shared = workspace.rename_field_at(&main, place("title", "own"), "heading");
         assert!(shared.unwrap().is_err());
+    }
+
+    fn apply_edits(source: &str, edits: &[TextEdit]) -> String {
+        let mut lines: Vec<String> = source.split('\n').map(str::to_string).collect();
+        for edit in edits {
+            let sl = edit.range.start.line as usize;
+            let sc = edit.range.start.character as usize;
+            let el = edit.range.end.line as usize;
+            let ec = edit.range.end.character as usize;
+            let prefix = lines[sl][..sc].to_string();
+            let suffix = lines[el][ec..].to_string();
+            let replaced = format!("{prefix}{}{suffix}", edit.new_text);
+            lines.splice(sl..=el, replaced.split('\n').map(str::to_string));
+        }
+        lines.join("\n")
+    }
+
+    #[test]
+    fn removing_a_field_updates_record_constructor_calls_and_values() {
+        let account = "module Account exposing (Account)
+
+
+type alias Account =
+    { title : String
+    , owner : String
+    }
+";
+        let main = "module Main exposing (direct, nested, mapped, second)
+
+import Account exposing (Account)
+
+
+direct : Account
+direct =
+    Account.Account \"Savings\" \"Ada\"
+
+
+nested : Account -> Account
+nested a =
+    Account a.title \"Bob\"
+
+
+mapped : (String -> String -> Account) -> Account
+mapped f =
+    f \"x\" \"y\"
+
+
+second : Account
+second =
+    mapped Account
+";
+        let (dir, workspace) = project(&[("Account.elm", account), ("Main.elm", main)]);
+        let account_uri = uri_of(&dir, "Account.elm");
+        let main_uri = uri_of(&dir, "Main.elm");
+
+        // Remove first field `title` (line 4, col 6)
+        let (type_name, field_name, all_fields, usages) = workspace
+            .prepare_remove_field(&account_uri, 4, 6)
+            .unwrap()
+            .unwrap();
+        let (msg, changes) =
+            Workspace::remove_field(&type_name, &field_name, all_fields.len(), &usages).unwrap();
+        assert!(msg.contains("3 use(s) of the Account constructor"), "{msg}");
+        let main_after = apply_edits(main, changes.get(&main_uri).unwrap());
+        assert!(main_after.contains("Account.Account \"Ada\""), "{main_after}");
+        assert!(main_after.contains("Account \"Bob\""), "{main_after}");
+        assert!(main_after.contains("mapped (\\_ -> Account)"), "{main_after}");
+
+        // Remove second field `owner` (line 5, col 6), testing bare value wrapper + no shadowing
+        let main_shadow = "module Main exposing (make)
+
+import Account exposing (Account)
+
+
+title : String
+title =
+    \"taken\"
+
+
+make : (String -> String -> Account) -> Account
+make f =
+    f title \"Ada\"
+
+
+useIt : Account
+useIt =
+    make Account
+";
+        let (dir2, ws2) = project(&[("Account.elm", account), ("Main.elm", main_shadow)]);
+        let acc2 = uri_of(&dir2, "Account.elm");
+        let main2 = uri_of(&dir2, "Main.elm");
+        let (tn, fn_, af, us) = ws2.prepare_remove_field(&acc2, 5, 6).unwrap().unwrap();
+        let (_, ch2) = Workspace::remove_field(&tn, &fn_, af.len(), &us).unwrap();
+        let after2 = apply_edits(main_shadow, ch2.get(&main2).unwrap());
+        assert!(
+            after2.contains("make (\\title2 _ -> Account title2)"),
+            "{after2}"
+        );
     }
 }

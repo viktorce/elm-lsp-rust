@@ -380,12 +380,16 @@ impl Workspace {
         // Get existing variants
         let existing_variants = variant_names(declaration, &content);
 
-        // Check if variant already exists
+        // Check if variant already exists in this type or clashes with another constructor in the module
         if existing_variants.contains(&new_variant_name.to_string()) {
             return super::PrepareAddVariantResult::error(&format!(
                 "Variant '{}' already exists in type '{}'",
                 new_variant_name, type_name
             ));
+        }
+        if let Some(clash) = module_constructor_clash(&tree, &content, type_name, new_variant_name)
+        {
+            return super::PrepareAddVariantResult::error(&clash);
         }
 
         // The places come in the order of the files' paths and of the cases in
@@ -981,6 +985,78 @@ fn type_declaration<'t>(
                 .is_some_and(|name| &content[name.byte_range()] == type_name)
     });
     found
+}
+
+/// Whether `new_variant_name` clashes with another custom type's variant or a
+/// record alias constructor declared in the same module.
+fn module_constructor_clash(
+    tree: &tree_sitter::Tree,
+    content: &str,
+    target_type: &str,
+    new_variant_name: &str,
+) -> Option<String> {
+    let root = tree.root_node();
+    let mut cursor = root.walk();
+    for declaration in root.children(&mut cursor) {
+        match declaration.kind() {
+            "type_declaration" => {
+                let Some(name_node) = child_of_kind(declaration, "upper_case_identifier") else {
+                    continue;
+                };
+                let other_type = &content[name_node.byte_range()];
+                if other_type == target_type {
+                    continue;
+                }
+                if variant_names(declaration, content)
+                    .iter()
+                    .any(|v| v == new_variant_name)
+                {
+                    return Some(format!(
+                        "Constructor '{}' is already declared by type '{}' in this module",
+                        new_variant_name, other_type
+                    ));
+                }
+            }
+            "type_alias_declaration" => {
+                let Some(name_node) = child_of_kind(declaration, "upper_case_identifier") else {
+                    continue;
+                };
+                let alias_name = &content[name_node.byte_range()];
+                if alias_name == new_variant_name
+                    && declaration
+                        .child_by_field_name("typeExpression")
+                        .is_some_and(is_record_type_expr)
+                {
+                    return Some(format!(
+                        "Constructor '{}' is already declared by record type alias '{}' in this module",
+                        new_variant_name, alias_name
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn is_record_type_expr(node: tree_sitter::Node) -> bool {
+    match node.kind() {
+        "record_type" => true,
+        "type_expression" => {
+            let mut cursor = node.walk();
+            let parts: Vec<_> = node
+                .named_children(&mut cursor)
+                .filter(|c| {
+                    matches!(
+                        c.kind(),
+                        "type_expression" | "type_ref" | "type_variable" | "record_type" | "tuple_type"
+                    )
+                })
+                .collect();
+            matches!(parts.as_slice(), [only] if is_record_type_expr(*only))
+        }
+        _ => false,
+    }
 }
 
 /// The edit that puts a new variant behind the last one of a type. It takes
@@ -2669,6 +2745,31 @@ problem light error =
                 "Ticket \"x\"",
                 "(Debug.todo \"FIXME: Variant Removal: Ticket\")"
             )
+        );
+    }
+
+    #[test]
+    fn test_add_variant_refuses_module_constructor_clash() {
+        let src = "module Main exposing (Color(..), Other(..), Box)\n\n\ntype Color\n    = Red\n    | Blue\n\n\ntype Other\n    = Shared\n\n\ntype alias Box =\n    { size : Int }\n";
+        let (dir, workspace) = project(&[("Main.elm", src)]);
+        let uri = uri_of(&dir, "Main.elm");
+
+        let clash_variant = workspace.prepare_add_variant(&uri, "Color", "Shared");
+        assert!(!clash_variant.success);
+        assert!(
+            clash_variant.message.contains("already declared by type 'Other'"),
+            "{}",
+            clash_variant.message
+        );
+
+        let clash_record = workspace.prepare_add_variant(&uri, "Color", "Box");
+        assert!(!clash_record.success);
+        assert!(
+            clash_record
+                .message
+                .contains("already declared by record type alias 'Box'"),
+            "{}",
+            clash_record.message
         );
     }
 }

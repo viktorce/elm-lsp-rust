@@ -4,11 +4,13 @@ use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{Duration, SystemTime};
 use tower_lsp::lsp_types::*;
 use walkdir::WalkDir;
 
 use crate::document::ElmSymbol;
+use crate::field_inference::PackageCache;
 use crate::parser::{child_of_kind, range_of, ElmParser};
 
 mod erd;
@@ -427,8 +429,10 @@ pub struct Workspace {
     /// The syntax tree and the text of each file of the index, by its URI
     parsed: HashMap<String, (tree_sitter::Tree, String)>,
     pub is_lamdera_project: bool,
-    /// Symbols from external packages (indexed separately)
-    pub external_symbols: HashMap<String, Vec<GlobalSymbol>>,
+    /// Symbols from external packages (indexed lazily on first lookup)
+    external_symbols: OnceLock<HashMap<String, Vec<GlobalSymbol>>>,
+    /// Cached parsed Elm package modules shared across field inference calls
+    pub(crate) package_cache: PackageCache,
     /// The source files as the index last read them
     file_stamps: HashMap<PathBuf, Option<FileStamp>>,
     /// elm.json as it was read, or `None` when there was none
@@ -460,7 +464,8 @@ impl Workspace {
             parser: ElmParser::new(),
             parsed: HashMap::new(),
             is_lamdera_project: false,
-            external_symbols: HashMap::new(),
+            external_symbols: OnceLock::new(),
+            package_cache: PackageCache::default(),
             file_stamps: HashMap::new(),
             elm_json_text: None,
             listed_source_dirs: Vec::new(),
@@ -513,10 +518,8 @@ impl Workspace {
             self.spell_source_directories();
         }
 
-        // Index all .elm files
+        // Index all .elm files (external packages are indexed lazily on demand)
         self.index_all_files()?;
-
-        self.index_external_packages();
 
         Ok(())
     }
@@ -595,9 +598,16 @@ impl Workspace {
         }
     }
 
-    /// Index the symbols of the packages in the versions that elm.json names,
-    /// for go-to-definition. The test modules can import the test-dependencies as well.
-    fn index_external_packages(&mut self) {
+    /// Symbols of the packages in the versions that elm.json names, indexed lazily
+    /// on first lookup (for go-to-definition and external import resolution).
+    pub fn external_symbols(&self) -> &HashMap<String, Vec<GlobalSymbol>> {
+        self.external_symbols
+            .get_or_init(|| self.load_external_packages())
+    }
+
+    /// Index the symbols of the packages in the versions that elm.json names.
+    fn load_external_packages(&self) -> HashMap<String, Vec<GlobalSymbol>> {
+        let mut symbols: HashMap<String, Vec<GlobalSymbol>> = HashMap::new();
         let json = self.elm_json();
         let caches = Self::package_caches(&json);
         let mut packages: Vec<PathBuf> = Vec::new();
@@ -617,34 +627,38 @@ impl Workspace {
                 }
             }
         }
+        let mut parser = ElmParser::new();
         for package in &packages {
             for entry in WalkDir::new(package).into_iter().flatten() {
                 if entry.path().extension().is_some_and(|ext| ext == "elm") {
-                    self.index_external_file(entry.path());
+                    self.index_external_file(&mut parser, entry.path(), &mut symbols);
                 }
             }
         }
+        symbols
     }
 
     /// Enter the symbols of a package's file, under their names alone and
     /// with the module in front
-    fn index_external_file(&mut self, path: &Path) {
+    fn index_external_file(
+        &self,
+        parser: &mut ElmParser,
+        path: &Path,
+        out: &mut HashMap<String, Vec<GlobalSymbol>>,
+    ) {
         let Ok(content) = std::fs::read_to_string(path) else {
             return;
         };
-        let (Ok(uri), Some(tree)) = (Url::from_file_path(path), self.parser.parse(&content)) else {
+        let (Ok(uri), Some(tree)) = (Url::from_file_path(path), parser.parse(&content)) else {
             return;
         };
         let Some(module_name) = self.extract_module_name(&tree, &content) else {
             return;
         };
-        for symbol in self.parser.extract_symbols(&tree, &content) {
+        for symbol in parser.extract_symbols(&tree, &content) {
             let global = GlobalSymbol::new(&symbol, &module_name, &uri);
             for name in [format!("{}.{}", module_name, symbol.name), symbol.name] {
-                self.external_symbols
-                    .entry(name)
-                    .or_default()
-                    .push(global.clone());
+                out.entry(name).or_default().push(global.clone());
             }
         }
     }
@@ -1233,6 +1247,9 @@ impl Workspace {
         files.sort_by_key(|(uri, _)| *uri);
 
         for (uri_str, (tree, source)) in files {
+            if !source.contains(name) {
+                continue;
+            }
             let rel = Url::parse(uri_str)
                 .ok()
                 .and_then(|u| u.to_file_path().ok())
@@ -1314,9 +1331,10 @@ impl Workspace {
 
     /// The first symbol of this name, of the project before the packages
     pub fn find_definition(&self, name: &str) -> Option<&GlobalSymbol> {
-        [&self.symbols, &self.external_symbols]
-            .into_iter()
-            .find_map(|symbols| symbols.get(name)?.first())
+        self.symbols
+            .get(name)
+            .and_then(|symbols| symbols.first())
+            .or_else(|| self.external_symbols().get(name)?.first())
     }
 
     /// The project's symbols of this name, which can have its module in front

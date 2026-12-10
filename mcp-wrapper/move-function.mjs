@@ -601,7 +601,7 @@ export async function moveFunction({ client, workspaceRoot, absPath, absTargetMo
     exposed && "- Updated target module's exposing list",
     plan.targetImports.length > 0 && `- Imported ${plan.targetImports.join(", ")} in target module`,
     `- Updated imports in ${filesUpdated} other file(s).`,
-    "All bare/qualified calls, exposing lists, and imports updated across the project. Run the compiler to verify.",
+    "All bare/qualified calls, exposing lists, and imports updated across the project. Skip git diff/grep; run the compiler once and stop if it passes.",
   ]
     .filter(Boolean)
     .join("\n");

@@ -252,7 +252,7 @@ impl Workspace {
             .find_map(|child| match child.kind() {
                 // type alias Foo = { ... }
                 "type_alias_declaration" => {
-                    self.find_record_type_node_erd(child.child_by_field_name("typeExpression")?)
+                    Self::find_record_type_node_erd(child.child_by_field_name("typeExpression")?)
                 }
                 // type Foo = Foo { ... }, with no other constructor
                 "type_declaration" => {
@@ -277,16 +277,13 @@ impl Workspace {
     }
 
     /// Find a record_type node within a type expression
-    fn find_record_type_node_erd<'a>(
-        &self,
-        node: tree_sitter::Node<'a>,
-    ) -> Option<tree_sitter::Node<'a>> {
+    fn find_record_type_node_erd(node: tree_sitter::Node<'_>) -> Option<tree_sitter::Node<'_>> {
         if node.kind() == "record_type" {
             return Some(node);
         }
         let mut cursor = node.walk();
         for child in node.children(&mut cursor) {
-            if let Some(found) = self.find_record_type_node_erd(child) {
+            if let Some(found) = Self::find_record_type_node_erd(child) {
                 return Some(found);
             }
         }
@@ -294,6 +291,7 @@ impl Workspace {
     }
 
     /// Process a field type for ERD relationships
+    #[allow(clippy::too_many_arguments)]
     fn process_erd_field(
         &self,
         parent_type: &str,
@@ -312,7 +310,7 @@ impl Workspace {
             // Skip self-references via "id" field (primary key, not FK)
             Some(target) if field_name == "id" && target == parent_type => return,
             Some(target) => target,
-            None => match self.extract_erd_entity_type(&inner_type) {
+            None => match Self::extract_erd_entity_type(&inner_type) {
                 Some(name) if !self.is_erd_scalar_type(&name) => name,
                 _ => return,
             },
@@ -441,12 +439,12 @@ impl Workspace {
     }
 
     /// Extract entity type name from a type expression
-    fn extract_erd_entity_type(&self, type_str: &str) -> Option<String> {
+    fn extract_erd_entity_type(type_str: &str) -> Option<String> {
         let trimmed = type_str.trim();
 
         // Handle parenthesized types
         if trimmed.starts_with('(') && trimmed.ends_with(')') {
-            return self.extract_erd_entity_type(&trimmed[1..trimmed.len() - 1]);
+            return Self::extract_erd_entity_type(&trimmed[1..trimmed.len() - 1]);
         }
 
         // Get the first identifier (type name)

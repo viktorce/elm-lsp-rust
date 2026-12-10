@@ -22,6 +22,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
 use tower_lsp::lsp_types::{Range, Url};
 use tree_sitter::{Node, Tree};
@@ -65,6 +66,12 @@ pub fn field_name_at<'a>(node: Node, source: &'a str) -> Option<&'a str> {
     is_field.then(|| &source[node.byte_range()])
 }
 
+/// Cached source text and syntax trees of Elm package modules across calls
+#[derive(Default)]
+pub struct PackageCache {
+    files: Mutex<HashMap<PathBuf, Arc<(String, Tree)>>>,
+}
+
 /// The uses of a field that removing it from its record changes
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FieldRemoval {
@@ -72,6 +79,10 @@ pub struct FieldRemoval {
     pub fields: Vec<FieldEdit>,
     /// The uses of the variables that the record patterns among them bind
     pub bound: Vec<FieldEdit>,
+    /// Uses of the record alias as a constructor (whose positional arguments follow `constructor_fields`)
+    pub constructor_calls: Vec<FieldEdit>,
+    /// The direct fields of the record alias in constructor argument order
+    pub constructor_fields: Vec<String>,
 }
 
 /// The edits that rename the field at `at` in the module `uri` to `new_name`.
@@ -80,11 +91,12 @@ pub struct FieldRemoval {
 pub fn rename_field(
     modules: &[SourceModule],
     package_dirs: &[PathBuf],
+    cache: Option<&PackageCache>,
     uri: &str,
     at: tree_sitter::Point,
     new_name: &str,
 ) -> Option<Result<Vec<FieldEdit>, String>> {
-    infer_field(modules, package_dirs, uri, at, |inference, node| {
+    infer_field(modules, package_dirs, cache, uri, at, |inference, node| {
         inference.plan_rename(uri, node, new_name)
     })
 }
@@ -96,10 +108,11 @@ pub fn rename_field(
 pub fn field_references(
     modules: &[SourceModule],
     package_dirs: &[PathBuf],
+    cache: Option<&PackageCache>,
     uri: &str,
     at: tree_sitter::Point,
 ) -> Option<Result<Vec<FieldEdit>, String>> {
-    infer_field(modules, package_dirs, uri, at, |inference, node| {
+    infer_field(modules, package_dirs, cache, uri, at, |inference, node| {
         inference.plan_references(uri, node)
     })
 }
@@ -110,10 +123,11 @@ pub fn field_references(
 pub fn field_definition(
     modules: &[SourceModule],
     package_dirs: &[PathBuf],
+    cache: Option<&PackageCache>,
     uri: &str,
     at: tree_sitter::Point,
 ) -> Option<FieldEdit> {
-    infer_field(modules, package_dirs, uri, at, |inference, node| {
+    infer_field(modules, package_dirs, cache, uri, at, |inference, node| {
         inference.declaration_of(uri, node)
     })?
     .ok()
@@ -125,10 +139,11 @@ pub fn field_definition(
 pub fn remove_field(
     modules: &[SourceModule],
     package_dirs: &[PathBuf],
+    cache: Option<&PackageCache>,
     uri: &str,
     at: tree_sitter::Point,
 ) -> Option<Result<FieldRemoval, String>> {
-    infer_field(modules, package_dirs, uri, at, |inference, node| {
+    infer_field(modules, package_dirs, cache, uri, at, |inference, node| {
         inference.plan_removal(uri, node)
     })
 }
@@ -138,6 +153,7 @@ pub fn remove_field(
 fn infer_field<T: Send>(
     modules: &[SourceModule],
     package_dirs: &[PathBuf],
+    cache: Option<&PackageCache>,
     uri: &str,
     at: tree_sitter::Point,
     plan: impl FnOnce(&mut Inference, usize) -> Result<T, String> + Send,
@@ -151,7 +167,7 @@ fn infer_field<T: Send>(
         std::thread::Builder::new()
             .stack_size(256 * 1024 * 1024)
             .spawn_scoped(scope, || {
-                let packages = PackageModules::read(package_dirs, modules);
+                let packages = PackageModules::read(package_dirs, modules, cache);
                 let mut inference = Inference::new(modules, &packages, &field);
                 inference.run();
                 plan(&mut inference, node_id)
@@ -595,8 +611,17 @@ struct PackageModules {
 
 struct PackageModule {
     package: usize,
-    source: String,
-    tree: Tree,
+    parsed: Arc<(String, Tree)>,
+}
+
+impl PackageModule {
+    fn source(&self) -> &str {
+        &self.parsed.0
+    }
+
+    fn tree(&self) -> &Tree {
+        &self.parsed.1
+    }
 }
 
 fn imported_modules(root: Node, source: &str) -> Vec<String> {
@@ -609,15 +634,9 @@ fn imported_modules(root: Node, source: &str) -> Vec<String> {
 }
 
 impl PackageModules {
-    fn read(dirs: &[PathBuf], project: &[SourceModule]) -> Self {
+    fn read(dirs: &[PathBuf], project: &[SourceModule], cache: Option<&PackageCache>) -> Self {
         let mut modules = Vec::new();
-        let mut parser = tree_sitter::Parser::new();
-        if parser
-            .set_language(&tree_sitter_elm::LANGUAGE.into())
-            .is_err()
-        {
-            return PackageModules { modules };
-        }
+        let mut parser: Option<tree_sitter::Parser> = None;
         // Where each module of each package lies
         let mut paths: HashMap<String, Vec<(usize, PathBuf)>> = HashMap::new();
         for (package, dir) in dirs.iter().enumerate() {
@@ -669,19 +688,36 @@ impl PackageModules {
             if !read.insert((*package, name)) {
                 continue;
             }
-            let Ok(source) = std::fs::read_to_string(path) else {
-                continue;
+            let cached = cache.and_then(|c| c.files.lock().ok()?.get(path).cloned());
+            let parsed = match cached {
+                Some(entry) => entry,
+                None => {
+                    let Ok(source) = std::fs::read_to_string(path) else {
+                        continue;
+                    };
+                    let p = parser.get_or_insert_with(|| {
+                        let mut p = tree_sitter::Parser::new();
+                        let _ = p.set_language(&tree_sitter_elm::LANGUAGE.into());
+                        p
+                    });
+                    let Some(tree) = p.parse(&source, None) else {
+                        continue;
+                    };
+                    let entry = Arc::new((source, tree));
+                    if let Some(c) = cache {
+                        if let Ok(mut guard) = c.files.lock() {
+                            guard.insert(path.clone(), Arc::clone(&entry));
+                        }
+                    }
+                    entry
+                }
             };
-            let Some(tree) = parser.parse(&source, None) else {
-                continue;
-            };
-            for imported in imported_modules(tree.root_node(), &source) {
+            for imported in imported_modules(parsed.1.root_node(), &parsed.0) {
                 wanted.push((Some(*package), imported));
             }
             modules.push(PackageModule {
                 package: *package,
-                source,
-                tree,
+                parsed,
             });
         }
         PackageModules { modules }
@@ -821,8 +857,8 @@ impl<'t> Inference<'t> {
             if let Some(module) = Module::read(
                 None,
                 Some(package.package),
-                &package.source,
-                package.tree.root_node(),
+                package.source(),
+                package.tree().root_node(),
             ) {
                 modules.push(module);
             }
@@ -2413,42 +2449,57 @@ impl<'t> Inference<'t> {
         Ok(edits)
     }
 
-    /// The uses that removing the field from its record changes. The
-    /// arguments of the record's constructor follow its fields, so a call of
-    /// it would take one argument too many.
+    /// The uses that removing the field from its record changes, including
+    /// uses of the record alias's constructor whose arguments follow its fields.
     fn plan_removal(&mut self, uri: &str, node_id: usize) -> Result<FieldRemoval, String> {
         let field = self.field.clone();
         let refusal = |reason: String| {
             format!("Removing the field `{field}` is not possible: {reason}. Nothing was changed.")
         };
         let class = self.one_record(uri, node_id).map_err(refusal)?;
-        // The record has one type at most
-        let alias = class
-            .iter()
-            .find_map(|i| match &self.occurrences[*i].owner {
-                Owner::Alias(module, name) => Some((module, name)),
-                _ => None,
-            });
-        if let Some((module, name)) = alias {
-            let mut calls: Vec<String> = self
-                .constructor_calls
-                .iter()
-                .filter(|((m, called), _)| &self.modules[*m].name == module && called == name)
-                .map(|(_, (m, node))| self.place_of(*m, *node))
-                .collect();
-            calls.sort();
-            calls.dedup();
-            if let Some(first) = calls.first() {
-                return Err(refusal(format!(
-                    "the record alias {name} is called as a constructor at {first}{}, whose arguments follow its fields",
-                    match calls.len() {
-                        1 => String::new(),
-                        n => format!(" and at {} more places", n - 1),
-                    }
-                )));
+        let mut removal = self.uses_of(&class);
+        // The record has one type at most; if it is a record alias whose direct
+        // constructor fields include `field`, collect all uses of that constructor
+        let alias = class.iter().find_map(|i| match &self.occurrences[*i].owner {
+            Owner::Alias(module, name) => {
+                Some((self.occurrences[*i].module, module.clone(), name.clone()))
+            }
+            _ => None,
+        });
+        if let Some((target_m, module, name)) = alias {
+            let order = self.modules[target_m]
+                .aliases
+                .get(&name)
+                .and_then(|node| record_type_of(node.child_by_field_name("typeExpression")?))
+                .map(|record_node| {
+                    let source = self.modules[target_m].source;
+                    named_children(record_node)
+                        .into_iter()
+                        .filter(|c| c.kind() == "field_type")
+                        .filter_map(|c| c.child_by_field_name("name"))
+                        .map(|n| text(n, source).to_string())
+                        .collect::<Vec<_>>()
+                });
+            if let Some(fields) = order {
+                if fields.iter().any(|f| f.as_str() == field.as_ref()) {
+                    removal.constructor_fields = fields;
+                    removal.constructor_calls = self
+                        .constructor_calls
+                        .iter()
+                        .filter(|((m, called), _)| {
+                            self.modules[*m].name == module && *called == name
+                        })
+                        .filter_map(|(_, (m, node))| {
+                            Some(FieldEdit {
+                                uri: self.modules[*m].uri?.to_string(),
+                                range: range_of(*node),
+                            })
+                        })
+                        .collect();
+                    sort_edits(&mut removal.constructor_calls);
+                }
             }
         }
-        let mut removal = self.uses_of(&class);
         sort_edits(&mut removal.fields);
         sort_edits(&mut removal.bound);
         Ok(removal)
@@ -2617,6 +2668,8 @@ impl<'t> Inference<'t> {
         let mut removal = FieldRemoval {
             fields: Vec::new(),
             bound: Vec::new(),
+            constructor_calls: Vec::new(),
+            constructor_fields: Vec::new(),
         };
         for &i in class {
             let o = &self.occurrences[i];
@@ -3043,6 +3096,7 @@ type alias Page msg =
             let edits = field_references(
                 &self.modules(),
                 std::slice::from_ref(&self.package_dir),
+                None,
                 &uri,
                 point,
             )
@@ -3056,6 +3110,7 @@ type alias Page msg =
             remove_field(
                 &self.modules(),
                 std::slice::from_ref(&self.package_dir),
+                None,
                 &uri,
                 point,
             )
@@ -3068,6 +3123,7 @@ type alias Page msg =
             let edits = rename_field(
                 &self.modules(),
                 std::slice::from_ref(&self.package_dir),
+                None,
                 &uri,
                 point,
                 "fresh",
@@ -3088,6 +3144,7 @@ type alias Page msg =
             let edits = rename_field(
                 &self.modules(),
                 std::slice::from_ref(&self.package_dir),
+                None,
                 &uri,
                 point,
                 new_name,
@@ -3836,7 +3893,7 @@ main account other =
     }
 
     #[test]
-    fn a_removal_from_an_alias_that_is_called_as_a_constructor_is_refused() {
+    fn a_removal_from_an_alias_reports_its_constructor_calls() {
         let main = "module Main exposing (main)
 
 import Account exposing (Account)
@@ -3847,14 +3904,8 @@ main =
     Account.Account \"Savings\" \"Ada\"
 ";
         let project = Project::new(&[("Account.elm", ACCOUNT), ("Main.elm", main)]);
-        let refusal = project.removal("Account.elm", "title").unwrap_err();
-        assert!(
-            refusal.contains("Removing the field `title` is not possible"),
-            "{refusal}"
-        );
-        assert!(
-            refusal.contains("constructor at /project/src/Main.elm:8:5"),
-            "{refusal}"
-        );
+        let removal = project.removal("Account.elm", "title").unwrap();
+        assert_eq!(removal.constructor_fields, vec!["title", "owner"]);
+        assert_eq!(places(&removal.constructor_calls), vec!["Main.elm:8:5"]);
     }
 }
