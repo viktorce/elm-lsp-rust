@@ -401,6 +401,16 @@ impl LanguageServer for ElmLanguageServer {
             return Ok(definition.map(GotoDefinitionResponse::Scalar));
         }
 
+        // Local binding (parameter, pattern variable, `let` binding, or own top-level declaration)
+        if let Ok(Some(range)) =
+            self.with_workspace(|workspace| Ok(workspace.local_definition(uri, position)))
+        {
+            return Ok(Some(GotoDefinitionResponse::Scalar(Location::new(
+                uri.clone(),
+                range,
+            ))));
+        }
+
         // A declaration of the file itself, then module-aware lookup from this file
         let declared = self.documents.get(uri).and_then(|doc| {
             let symbol = doc.get_symbol_at_position(position)?;
@@ -533,37 +543,37 @@ impl LanguageServer for ElmLanguageServer {
         let mut actions = Vec::new();
         self.refuse_a_waiting_file(uri)?;
 
-        // An import for each symbol that the word at the start of the range can mean
-        let word = self.word_at(uri, range.start, true).unwrap_or_default();
-        let symbols = self.with_workspace(|workspace| Ok(workspace.get_symbols(&word)));
-        for sym in symbols.unwrap_or_default() {
-            // Below the module declaration
-            let edit = TextEdit::new(
-                Range::new(Position::new(2, 0), Position::new(2, 0)),
-                format!("import {} exposing ({})\n", sym.module_name, sym.name),
-            );
+        let (imports, exposes) = self
+            .with_workspace(|workspace| {
+                Ok((
+                    workspace.import_fixes(uri, range.start),
+                    workspace.expose_fixes(uri, range.start),
+                ))
+            })
+            .unwrap_or_default();
+
+        for fix in imports {
             actions.push(CodeActionOrCommand::CodeAction(CodeAction {
-                title: format!("Import {} from {}", sym.name, sym.module_name),
+                title: fix.title,
                 kind: Some(CodeActionKind::QUICKFIX),
                 edit: Some(WorkspaceEdit::new(HashMap::from([(
                     uri.clone(),
-                    vec![edit],
+                    vec![fix.edit],
                 )]))),
                 ..Default::default()
             }));
         }
 
-        // Check if cursor is on a function that could be exposed
-        if let Some(doc) = self.documents.get(uri) {
-            if let Some(symbol) = doc.get_symbol_at_position(range.start) {
-                if symbol.kind == SymbolKind::FUNCTION {
-                    actions.push(CodeActionOrCommand::CodeAction(CodeAction {
-                        title: format!("Expose {}", symbol.name),
-                        kind: Some(CodeActionKind::REFACTOR),
-                        ..Default::default()
-                    }));
-                }
-            }
+        for fix in exposes {
+            actions.push(CodeActionOrCommand::CodeAction(CodeAction {
+                title: fix.title,
+                kind: Some(CodeActionKind::REFACTOR),
+                edit: Some(WorkspaceEdit::new(HashMap::from([(
+                    uri.clone(),
+                    vec![fix.edit],
+                )]))),
+                ..Default::default()
+            }));
         }
 
         if actions.is_empty() {
@@ -831,6 +841,23 @@ impl LanguageServer for ElmLanguageServer {
                     CMD_RENAME_FUNCTION => Some("function"),
                     _ => None,
                 };
+                if wanted.is_none() || wanted == Some("function") {
+                    if let Ok(Some(local)) = self.with_workspace(|ws| {
+                        Ok(ws.rename_local(&uri, position, &new_name))
+                    }) {
+                        return Ok(Some(match local.edits {
+                            Ok(edits) => json!({
+                                "success": true,
+                                "kind": "local",
+                                "oldName": local.old_name,
+                                "newName": new_name,
+                                "typeName": serde_json::Value::Null,
+                                "changes": HashMap::from([(uri, edits)])
+                            }),
+                            Err(error) => json!({ "success": false, "error": error }),
+                        }));
+                    }
+                }
                 let (mut kind, mut old_name) = self.symbol_at(&uri, position);
                 if wanted.is_none() && kind == "unknown" {
                     if let Ok(Some((field_name, _))) =

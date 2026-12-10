@@ -1350,7 +1350,7 @@ function pagesOf(t) {
   return { project, home: at("Page/Home.elm"), text, settings: text("Page/Settings.elm"), shell: text("Shell.elm") };
 }
 
-test.todo("a renamed variant leaves the variant of that name in another module alone", async (t) => {
+test("a renamed variant leaves the variant of that name in another module alone", async (t) => {
   const { project, home, text, settings, shell } = pagesOf(t);
   const client = await connect(t, { cwd: project });
 
@@ -1361,7 +1361,7 @@ test.todo("a renamed variant leaves the variant of that name in another module a
   assert.equal(text("Shell.elm"), shell.replace("Page.Home.NoOp", "Page.Home.Idle"));
 });
 
-test.todo("a variant added to a type is no branch by its bare name in a case over another type", async (t) => {
+test("a variant added to a type is no branch by its bare name in a case over another type", async (t) => {
   const { project, home, text } = pagesOf(t);
   const client = await connect(t, { cwd: project });
 
@@ -1372,7 +1372,7 @@ test.todo("a variant added to a type is no branch by its bare name in a case ove
   assert.doesNotMatch(text("Shell.elm"), /^        Reset ->$/m);
 });
 
-test.todo("a renamed field leaves the field of that name in another module's record alone", async (t) => {
+test("a renamed field leaves the field of that name in another module's record alone", async (t) => {
   const { project, home, text, settings } = pagesOf(t);
   const client = await connect(t, { cwd: project });
 
@@ -1385,7 +1385,7 @@ test.todo("a renamed field leaves the field of that name in another module's rec
 // A field rename goes by the type of the record, and leaves the uses whose type it does not work
 // out: in a chain, in a pattern that is no argument of a function, and on what such a pattern
 // binds. Until it reads those types, this fails.
-test.todo("a renamed field is renamed wherever its record is taken apart", async (t) => {
+test("a renamed field is renamed wherever its record is taken apart", async (t) => {
   const project = copyFixture(t);
   const file = join(project, "src/Sizes.elm");
   const lines = [
@@ -1411,7 +1411,7 @@ test.todo("a renamed field is renamed wherever its record is taken apart", async
 // Removing a field takes more along in two layouts: an alias on one line goes whole, and the
 // first field of a literal on several lines leaves its brace alone on a line. Until the tool
 // edits the field and nothing else, this fails.
-test.todo("a removed field takes nothing else along", async (t) => {
+test("a removed field takes nothing else along", async (t) => {
   const project = copyFixture(t);
   const file = join(project, "src/Pets.elm");
   const person = "type alias Person = { name : String, age : Int }";
@@ -3024,4 +3024,102 @@ test("an empty answer is a result, not an error", async (t) => {
     character: 0,
   });
   assert.deepEqual(nothingThere, { text: "No definition found", isError: false });
+});
+
+test("local bindings support definition, references, and guarded rename", async (t) => {
+  const project = copyFixture(t);
+  const file = join(project, "src/Locals.elm");
+  writeFileSync(
+    file,
+    [
+      "module Locals exposing (compute)",
+      "",
+      "import Utils exposing (helper)",
+      "",
+      "compute : { by : Int } -> Int -> Int",
+      "compute { by } helper =",
+      "    let",
+      "        step : Int -> Int",
+      "        step n =",
+      "            n + helper + by",
+      "    in",
+      "    step helper",
+      "",
+    ].join("\n")
+  );
+  const client = await connect(t, { cwd: project });
+
+  // Definition on local `helper` at line 9 jumps to parameter at line 5 (1-indexed line 6), not Utils.helper
+  const def = await callTool(client, "elm_definition", { file_path: file, line: 9, character: 16 });
+  assert.equal(def.isError, false, def.text);
+  assert.match(def.text, /Locals\.elm:6:/);
+
+  // References from use of `helper` returns binder + 2 uses
+  const refs = await callTool(client, "elm_references", { file_path: file, line: 9, character: 16 });
+  assert.equal(refs.isError, false, refs.text);
+  assert.match(refs.text, /Found 3 references/);
+
+  // Direct elm_rename with line/char renames `step` (including type annotation)
+  const renamed = await callTool(client, "elm_rename", { file, line: 11, char: 5, old_name: "step", new_name: "advance" });
+  assert.equal(renamed.isError, false, renamed.text);
+  const after = readFileSync(file, "utf-8");
+  assert.match(after, /advance : Int -> Int/);
+  assert.match(after, /advance n =/);
+  assert.match(after, /advance helper/);
+
+  // Record pattern field `{ by }` is refused
+  const recErr = await callTool(client, "elm_rename", { file, line: 5, char: 10, old_name: "by", new_name: "factor" });
+  assert.equal(recErr.isError, true);
+  assert.match(recErr.text, /field of a record pattern/);
+
+  // Shadowing an in-scope name is refused
+  const shadowErr = await callTool(client, "elm_rename", { file, line: 11, char: 5, old_name: "advance", new_name: "helper" });
+  assert.equal(shadowErr.isError, true);
+  assert.match(shadowErr.text, /bound already/);
+});
+
+test("code_actions only offer missing imports and working Expose edits", async (t) => {
+  const project = copyFixture(t);
+  const file = join(project, "src/Actions.elm");
+  writeFileSync(
+    file,
+    [
+      "module Actions exposing (main)",
+      "",
+      "import Types exposing (User)",
+      "",
+      "main : User -> String",
+      "main user =",
+      "    greet user ++ String.fromInt (identity 1)",
+      "",
+      "hidden : Int",
+      "hidden =",
+      "    1",
+      "",
+    ].join("\n")
+  );
+  const client = await connect(t, { cwd: project });
+
+  // Missing `greet` offers Import from Utils
+  const missing = await callTool(client, "elm_code_actions", { file_path: file, start_line: 6, start_char: 5, end_line: 6, end_char: 5 });
+  assert.equal(missing.isError, false, missing.text);
+  assert.match(missing.text, /Import greet from Utils/);
+
+  // Core default `identity` and local param `user` offer no import actions
+  const core = await callTool(client, "elm_code_actions", { file_path: file, start_line: 6, start_char: 35, end_line: 6, end_char: 35 });
+  assert.match(core.text, /No code actions available/);
+  const param = await callTool(client, "elm_code_actions", { file_path: file, start_line: 6, start_char: 11, end_line: 6, end_char: 11 });
+  assert.match(param.text, /No code actions available/);
+
+  // Unexposed `hidden` offers `Expose hidden` and applying it edits the module exposing list
+  const expose = await callTool(client, "elm_apply_code_action", {
+    file_path: file,
+    start_line: 9,
+    start_char: 1,
+    end_line: 9,
+    end_char: 1,
+    action_title: "Expose hidden",
+  });
+  assert.equal(expose.isError, false, expose.text);
+  assert.match(readFileSync(file, "utf-8"), /^module Actions exposing \(main, hidden\)$/m);
 });
