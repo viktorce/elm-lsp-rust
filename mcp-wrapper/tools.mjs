@@ -156,8 +156,8 @@ const relPath = (workspaceRoot, absPath) => relative(workspaceRoot, absPath) || 
 
 async function applyEdits(changes, client, workspaceRoot) {
   const applied = await applyWorkspaceEdit(changes, client, workspaceRoot);
-  const shown = applied.slice(0, 20).map((a) => `  ${relPath(workspaceRoot, a.path)}: ${a.edits} edits`);
-  if (applied.length > 20) shown.push(`  ... and ${applied.length - 20} more file(s)`);
+  const shown = applied.slice(0, 10).map((a) => `  ${relPath(workspaceRoot, a.path)}: ${a.edits} edits`);
+  if (applied.length > 10) shown.push(`  ... and ${applied.length - 10} more file(s)`);
 
   const lineEntries = Object.entries(changes || {})
     .map(([uri, edits]) => {
@@ -166,8 +166,8 @@ async function applyEdits(changes, client, workspaceRoot) {
       return `  ${file}:${lines.slice(0, 8).join(",")}${lines.length > 8 ? ",..." : ""}`;
     })
     .sort();
-  if (lineEntries.length > 15) {
-    lineEntries.splice(15, lineEntries.length - 15, `  ... and ${lineEntries.length - 15} more file(s)`);
+  if (lineEntries.length > 10) {
+    lineEntries.splice(10, lineEntries.length - 10, `  ... and ${lineEntries.length - 10} more file(s)`);
   }
 
   return {
@@ -183,12 +183,9 @@ async function formatLeftovers(client, name) {
     const r = await client.executeCommand("elm.leftovers", [name]);
     if (!r || r.error || typeof r.codeCount !== "number") return "";
     const parts = [];
-    if (r.codeCount) {
-      const ex = r.codeExamples?.length ? ` (${r.codeExamples.join(", ")}${r.codeCount > r.codeExamples.length ? ", ..." : ""})` : "";
-      parts.push(`${r.codeCount} other-symbol${ex}`);
-    }
-    if (r.commentCount) parts.push(`${r.commentCount} comment (intentionally kept)`);
-    if (r.stringCount) parts.push(`${r.stringCount} string literal (intentionally kept)`);
+    if (r.codeCount) parts.push(`${r.codeCount} unrelated symbol(s) in other scopes (intentionally kept)`);
+    if (r.commentCount) parts.push(`${r.commentCount} comment(s) (intentionally kept)`);
+    if (r.stringCount) parts.push(`${r.stringCount} string literal(s) (intentionally kept)`);
     return parts.length === 0
       ? `\nRemaining "${name}" in Elm files: 0.`
       : `\nUntouched "${name}" in Elm files: ${parts.join("; ")}.`;
@@ -212,7 +209,7 @@ async function finishRename({ client, workspaceRoot, kind, oldName, newName, typ
     kind === "field"
       ? `Renamed field "${oldName}" to "${newName}" in ${fileCount} files (${totalEdits} total edits):`
       : `Renamed ${kind} "${oldName}" to "${newName}"${owner}\nApplied ${totalEdits} edit(s) in ${fileCount} file(s):`;
-  return `${heading}\n${summary}${leftovers}\nAll Elm references updated; leave comments, strings, and non-Elm files untouched. Run the compiler to verify.`;
+  return `${heading}\n${summary}${leftovers}\nAll Elm references updated; leave comments, strings, unrelated symbols, and non-Elm files untouched. Skip git diff/grep; run the compiler once and stop if it passes.`;
 }
 
 // Auto-detect rename (type, variant, function, or field) when `kind` is omitted in `elm_rename`.
@@ -388,8 +385,8 @@ export function runInTurn(tool, args) {
 
 // What elm_prepare_remove_field and elm_remove_field will not do
 const REMOVE_FIELD_LIMITS =
-  "Type inference tells which record each use of the field belongs to. Refuses and changes nothing where records of another alias, " +
-  "or of a package, share the field with this one, where the alias is called as a constructor, where the field is the only one that " +
+  "Type inference tells which record each use of the field belongs to. Updates record constructor calls (dropping the field's argument or wrapping bare values). " +
+  "Refuses and changes nothing where records of another alias, or of a package, share the field with this one, where the field is the only one that " +
   "uses a type variable of the alias, and where it cannot type code that uses a field of that name. The refusal names the place";
 
 export const tools = [
@@ -853,7 +850,7 @@ export const tools = [
       return (
         `Successfully: ${result.message}\n` +
         `Applied ${totalEdits} edit(s) in ${fileCount} file(s):\n${summary}${leftovers}\n` +
-        `Variant and matching/redundant branches removed; constructor uses replaced with Debug.todo. Run the compiler to verify.`
+        `Variant and matching/redundant branches removed; constructor uses replaced with Debug.todo. Skip git diff/grep; run the compiler once and stop if it passes.`
       );
     },
   },
@@ -1002,6 +999,9 @@ export const tools = [
       summary += `- Record literals ({ field = value }): ${result.recordLiteralCount} (will be removed)\n`;
       summary += `- Record updates ({ x | field = value }): ${result.recordUpdateCount} (will be removed)\n`;
       summary += `- Variables that record patterns bind ({ field } -> field): ${result.patternVariableCount} (will be replaced with Debug.todo)\n`;
+      if (result.constructorUseCount > 0) {
+        summary += `- Record constructor uses: ${result.constructorUseCount} (field argument removed or wrapped)\n`;
+      }
       summary += `- **Total:** ${result.totalUsages}\n`;
 
       summary += result.canRemove
@@ -1043,7 +1043,7 @@ export const tools = [
       return (
         `Successfully: ${result.message}\n` +
         `Applied ${totalEdits} edit(s) in ${fileCount} file(s):\n${summary}${leftovers}\n` +
-        `Run the compiler to verify.`
+        `Skip git diff/grep; run the compiler once and stop if it passes.`
       );
     },
   },
@@ -1172,7 +1172,7 @@ export const tools = [
       return (
         `Successfully: ${result.message}\n` +
         `Applied ${totalEdits} edit(s) in ${fileCount} file(s) (appended last to ${type_name}):\n${lineSummary}\n` +
-        `Run the compiler to verify.`
+        `Skip git diff/grep; run the compiler once and stop if it passes.`
       );
     },
   },

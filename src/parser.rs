@@ -44,7 +44,7 @@ impl ElmParser {
             }
         }
 
-        self.walk_node(root, source, &mut symbols, &type_annotations);
+        Self::walk_node(root, source, &mut symbols, &type_annotations);
 
         symbols
     }
@@ -150,7 +150,6 @@ impl ElmParser {
     }
 
     fn walk_node(
-        &self,
         node: Node,
         source: &str,
         symbols: &mut Vec<ElmSymbol>,
@@ -201,7 +200,7 @@ impl ElmParser {
         }
 
         for child in node.children(&mut cursor) {
-            self.walk_node(child, source, symbols, type_annotations);
+            Self::walk_node(child, source, symbols, type_annotations);
         }
     }
 }

@@ -260,6 +260,8 @@ pub enum FieldUsageType {
     RecordUpdate,
     /// A use of the variable that a record pattern binds: { name } -> name
     PatternVariable,
+    /// A use of the record alias as a constructor function: User "a" 1 or map2 User
+    ConstructorUse,
 }
 
 /// A use of a field, and what removing the field does there

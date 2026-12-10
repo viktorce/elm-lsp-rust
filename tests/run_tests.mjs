@@ -135,9 +135,16 @@ test("remove field: every shape of use, the other alias's field stays, and it co
   result.assertCompiles();
 });
 
-test("remove field: a constructor call, records that meet and a type variable left unused are refused, and nothing changes", async (t) => {
+test("remove field: constructor call loses the removed field's argument and compiles", async (t) => {
+  const result = await onFields(t, "remove-field-constructor", "elm_remove_field", "Account.elm", { line: 4, character: 6, field_name: "title" });
+  assertContains(result.answer, "Successfully");
+  assertContains(result.answer, "1 use(s) of the Account constructor");
+  assertContains(result.read("Main.elm"), 'Account.Account "Ada"');
+  result.assertCompiles();
+});
+
+test("remove field: records that meet and a type variable left unused are refused, and nothing changes", async (t) => {
   for (const [fixture, file, line, field_name, reason] of [
-    ["remove-field-constructor", "Account.elm", 4, "title", "called as a constructor at"],
     ["shared-record", "Tile.elm", 4, "title", "Draft.Draft"],
     ["remove-field-type-variable", "Form.elm", 7, "note", "the type variable `extra`"],
   ]) {

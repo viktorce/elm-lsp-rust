@@ -976,6 +976,7 @@ impl LanguageServer for ElmLanguageServer {
                     "recordLiteralCount": count(FieldUsageType::RecordLiteral),
                     "recordUpdateCount": count(FieldUsageType::RecordUpdate),
                     "patternVariableCount": count(FieldUsageType::PatternVariable),
+                    "constructorUseCount": count(FieldUsageType::ConstructorUse),
                     "totalUsages": usages.len()
                 })))
             }
