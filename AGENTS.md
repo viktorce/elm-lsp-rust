@@ -47,7 +47,7 @@ The suites need `elm` 0.19.1 and `elm-format` on `PATH`, and Node.js 20.4 or new
 
 ## MCP Tool
 
-Seven minimal MCP tools (~702 tokens vs ~6,290 for 22 verbose tools, -88.8%):
+Seven minimal MCP tools (~688 tokens vs ~6,290 for 22 verbose tools, -89.1%):
 - Direct refactoring tools (auto-locate declarations via Rust tree-sitter AST; accept `type` to disambiguate fields/variants): `elm_rename`, `elm_move_function`, `elm_add_variant`, `elm_remove_variant`, `elm_remove_field`.
 - Read-only query tool (`readOnlyHint: true`): `elm_query` accepting `{ action, params }` for `definition`, `references`, `symbols`, `diagnostics`, `code_actions`, `notify_file_changed`, `help` (sole tool exposed under `--read-only`, ~154 tokens).
 - File-writing tool: `elm_edit` accepting `{ action, params }` for `format`, `apply_code_action`, `rename_file`, `move_file`, `erd`, `help`.

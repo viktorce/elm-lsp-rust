@@ -2753,6 +2753,7 @@ test("exposes 7 minimal tools within context budget, enforces read-only elm_quer
   assert.doesNotMatch(json, /\$schema|additionalProperties|taskSupport/);
   assert.equal(listed.tools[0].annotations, undefined);
   assert.deepEqual(listed.tools[5].annotations, { readOnlyHint: true, destructiveHint: false, openWorldHint: true });
+  assert.doesNotMatch(listed.tools[5].description, /dry_run/);
   assert.deepEqual(listed.tools[6].annotations, { destructiveHint: false });
 
   // Read-only elm_query refuses write actions and directs callers to elm_edit
@@ -2874,6 +2875,7 @@ test("--read-only exposes only read-only elm_query and blocks write tools", asyn
   assert.equal(listed.length, 1);
   assert.equal(listed[0].name, "elm_query");
   assert.deepEqual(listed[0].annotations, { readOnlyHint: true, destructiveHint: false, openWorldHint: true });
+  assert.match(listed[0].description, /dry_run:true/);
 
   const directRename = await callTool(client, "elm_rename", {
     file: join(project, "src/Utils.elm"),

@@ -115,9 +115,15 @@ const DIRECT_TOOLS = [
 const ELM_QUERY_TOOL = {
   name: "elm_query",
   description:
-    "Read-only Elm LSP queries (0-indexed line/UTF-8 byte char): definition, references, symbols, diagnostics, code_actions, notify_file_changed, add_variant/remove_variant/remove_field(dry_run:true), help(action?).",
+    "Read-only Elm LSP queries (0-indexed line/UTF-8 byte char): definition, references, symbols, diagnostics, code_actions, notify_file_changed, help(action?).",
   inputSchema: QUERY_SCHEMA,
   annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
+};
+
+const READ_ONLY_QUERY_TOOL = {
+  ...ELM_QUERY_TOOL,
+  description:
+    "Read-only Elm LSP queries (0-indexed line/UTF-8 byte char): definition, references, symbols, diagnostics, code_actions, notify_file_changed, add_variant/remove_variant/remove_field(dry_run:true), help(action?).",
 };
 
 const ELM_EDIT_TOOL = {
@@ -451,7 +457,7 @@ function createMcpServer({ readOnly }) {
   );
 
   server.setRequestHandler(ListToolsRequestSchema, async () => ({
-    tools: readOnly ? [ELM_QUERY_TOOL] : DEFAULT_TOOLS,
+    tools: readOnly ? [READ_ONLY_QUERY_TOOL] : DEFAULT_TOOLS,
   }));
 
   // Validate synchronously so two calls that arrive together take their turns in arrival order.

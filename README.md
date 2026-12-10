@@ -18,7 +18,7 @@ For agent-driven setup, point your agent at [docs/agent-install.md](docs/agent-i
 
 ## MCP tools
 
-7 minimal tools (`~702` upfront tokens vs `~6,290` for 22 schemas, `-88.8%`). Refactoring tools auto-locate declarations via tree-sitter AST (`type` disambiguates fields and variants) and pre-warm the server at startup.
+7 minimal tools (`~688` upfront tokens vs `~6,290` for 22 schemas, `-89.1%`). Refactoring tools auto-locate declarations via tree-sitter AST (`type` disambiguates fields and variants) and pre-warm the server at startup.
 
 | Tool | Purpose |
 |---|---|
