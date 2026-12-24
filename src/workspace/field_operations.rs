@@ -58,7 +58,7 @@ impl Workspace {
             remove_field(
                 modules,
                 dirs,
-                Some(&self.package_cache),
+                Some(&self.inference_cache),
                 Some(&self.tree_cache),
                 uri.as_str(),
                 point,
@@ -479,8 +479,7 @@ impl Workspace {
                 let source = self.sources.get(uri)?;
                 Some(SourceModule {
                     uri,
-                    source: source.as_ref(),
-                    source_arc: Some(source),
+                    source,
                     tree: None,
                 })
             })
@@ -502,7 +501,7 @@ impl Workspace {
             rename_field(
                 modules,
                 dirs,
-                Some(&self.package_cache),
+                Some(&self.inference_cache),
                 Some(&self.tree_cache),
                 uri.as_str(),
                 point,
@@ -526,7 +525,7 @@ impl Workspace {
             field_references(
                 modules,
                 dirs,
-                Some(&self.package_cache),
+                Some(&self.inference_cache),
                 Some(&self.tree_cache),
                 uri.as_str(),
                 point,
@@ -544,8 +543,7 @@ impl Workspace {
             .iter()
             .map(|(uri, source)| SourceModule {
                 uri,
-                source: source.as_ref(),
-                source_arc: Some(source),
+                source,
                 tree: None,
             })
             .collect();
@@ -553,7 +551,7 @@ impl Workspace {
         let found = field_definition(
             &modules,
             &self.package_dirs(),
-            Some(&self.package_cache),
+            Some(&self.inference_cache),
             Some(&self.tree_cache),
             uri.as_str(),
             point,

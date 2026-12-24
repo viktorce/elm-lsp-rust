@@ -117,9 +117,12 @@ impl ElmLanguageServer {
         self.workspace.write().ok()?.as_mut().map(change)
     }
 
-    /// Take in the new text of a document. This must not wait for anything:
-    /// a client sends its request right behind the document, and that order
-    /// holds only as long as a notification is done when its handler returns.
+    /// Take in the new text of a document. A client sends its request right
+    /// behind the document, and that order holds only as long as a
+    /// notification is done when its handler returns. It waits for the write
+    /// lock of the index, and so for every request that holds the read lock.
+    /// A field request holds it until it answers, also while it waits on the
+    /// inference thread behind the field requests before it.
     fn on_change(&self, uri: Url, text: String) {
         let parsed = Workspace::parse_file(&self.parser, &text);
         self.on_parsed_change(uri, Arc::from(text), parsed);
@@ -1309,6 +1312,414 @@ impl LanguageServer for ElmLanguageServer {
             _ => Ok(Some(json!({
                 "error": format!("Unknown command: {}", params.command)
             }))),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! The inference thread remembers what it read of each module from one
+    //! request to the next. Each of these changes the project between two
+    //! field requests in one of the ways a client can, and asks a server that
+    //! starts from the project as it is now for the answers to compare.
+
+    use super::*;
+    use std::fs;
+    use std::path::Path;
+    use tempfile::TempDir;
+
+    const ITEM: &str = "module Item exposing (Item)
+
+
+type alias Item =
+    { title : String
+    , price : String
+    }
+";
+
+    const USE: &str = "module Use exposing (describe, label)
+
+import Item exposing (Item)
+
+
+describe : Item -> String
+describe item =
+    item.title
+
+
+label : Item -> String
+label item =
+    item.price
+";
+
+    /// `USE` with the two fields swapped, and a function more
+    const SWAPPED: &str = "module Use exposing (describe, label, shout)
+
+import Item exposing (Item)
+
+
+describe : Item -> String
+describe item =
+    item.price
+
+
+label : Item -> String
+label item =
+    item.title
+
+
+shout : Item -> String
+shout thing =
+    thing.title ++ \"!\"
+";
+
+    fn project() -> TempDir {
+        let dir = TempDir::new().unwrap();
+        fs::write(
+            dir.path().join("elm.json"),
+            r#"{ "source-directories": ["src"] }"#,
+        )
+        .unwrap();
+        fs::create_dir(dir.path().join("src")).unwrap();
+        write(&dir, "Item.elm", ITEM);
+        write(&dir, "Use.elm", USE);
+        dir
+    }
+
+    fn write(dir: &TempDir, file: &str, text: &str) {
+        fs::write(dir.path().join("src").join(file), text).unwrap();
+    }
+
+    fn uri(dir: &TempDir, file: &str) -> Url {
+        Url::from_file_path(dir.path().join("src").join(file)).unwrap()
+    }
+
+    async fn server(root: &Path) -> ElmLanguageServer {
+        let server = ElmLanguageServer::default();
+        #[allow(deprecated)]
+        let params = InitializeParams {
+            root_uri: Some(Url::from_directory_path(root).unwrap()),
+            ..Default::default()
+        };
+        server.initialize(params).await.unwrap();
+        server
+    }
+
+    async fn command(
+        server: &ElmLanguageServer,
+        name: &str,
+        arguments: Vec<serde_json::Value>,
+    ) -> serde_json::Value {
+        let params = ExecuteCommandParams {
+            command: name.to_string(),
+            arguments,
+            work_done_progress_params: Default::default(),
+        };
+        json!(server.execute_command(params).await.unwrap())
+    }
+
+    fn answer<T: serde::Serialize>(result: Result<T>) -> serde_json::Value {
+        match result {
+            Ok(value) => json!(value),
+            Err(error) => json!({ "error": error.message }),
+        }
+    }
+
+    fn at(uri: &Url, line: u32, character: u32) -> TextDocumentPositionParams {
+        TextDocumentPositionParams::new(
+            TextDocumentIdentifier::new(uri.clone()),
+            Position::new(line, character),
+        )
+    }
+
+    /// What the server answers to the four field requests: removal and its
+    /// preview, rename and references of `title` at its declaration, and the
+    /// definition of the field in the first function of the module `user`
+    async fn answers(server: &ElmLanguageServer, dir: &TempDir, user: &str) -> serde_json::Value {
+        let item = uri(dir, "Item.elm");
+        let field = || vec![json!(item), json!(4), json!(6)];
+        let references = server
+            .references(ReferenceParams {
+                text_document_position: at(&item, 4, 6),
+                work_done_progress_params: Default::default(),
+                partial_result_params: Default::default(),
+                context: ReferenceContext {
+                    include_declaration: true,
+                },
+            })
+            .await;
+        let rename = server
+            .rename(RenameParams {
+                text_document_position: at(&item, 4, 6),
+                new_name: "name".to_string(),
+                work_done_progress_params: Default::default(),
+            })
+            .await;
+        let definition = server
+            .goto_definition(GotoDefinitionParams {
+                text_document_position_params: at(&uri(dir, user), 7, 9),
+                work_done_progress_params: Default::default(),
+                partial_result_params: Default::default(),
+            })
+            .await;
+        json!({
+            "prepare": command(server, CMD_PREPARE_REMOVE_FIELD, field()).await,
+            "remove": command(server, CMD_REMOVE_FIELD, field()).await,
+            "references": answer(references),
+            "rename": answer(rename),
+            "definition": answer(definition),
+        })
+    }
+
+    /// Whether no request of `answers` refused, references and rename found
+    /// what they were asked for, and the definition did where `definition`
+    fn answered(answers: &serde_json::Value, definition: bool) -> bool {
+        let text = answers.to_string();
+        !text.contains("\"error\"")
+            && !text.contains("\"success\":false")
+            && !answers["references"].is_null()
+            && !answers["rename"].is_null()
+            && answers["definition"].is_null() != definition
+    }
+
+    /// The answers of a server that starts from a copy of the project, in
+    /// another place so that nothing remembered of the project can serve it,
+    /// with the files named as in the project
+    async fn answers_of_a_copy(dir: &TempDir, user: &str) -> serde_json::Value {
+        let copy = TempDir::new().unwrap();
+        fs::copy(dir.path().join("elm.json"), copy.path().join("elm.json")).unwrap();
+        fs::create_dir(copy.path().join("src")).unwrap();
+        for file in fs::read_dir(dir.path().join("src")).unwrap() {
+            let file = file.unwrap();
+            fs::copy(file.path(), copy.path().join("src").join(file.file_name())).unwrap();
+        }
+        let answers = answers(&server(copy.path()).await, &copy, user)
+            .await
+            .to_string();
+        let place = |dir: &TempDir| Url::from_directory_path(dir.path()).unwrap().to_string();
+        serde_json::from_str(&answers.replace(&place(&copy), &place(dir))).unwrap()
+    }
+
+    /// A way in which a client changes the project between two requests
+    enum Change {
+        /// `Use` gets other text in the editor, and on disk
+        Edited,
+        /// `Use` gets other text, which the client sends along
+        FilesChanged,
+        /// `Use` gets other text on disk, and the server reads the disk again
+        SyncWithDisk,
+        /// `Use` is deleted
+        Deleted,
+        /// `Use` is renamed, and the client says so
+        Renamed,
+        /// `Use` is renamed on disk, and the server reads the disk again
+        RenamedOnDisk,
+    }
+
+    async fn apply(change: Change, server: &ElmLanguageServer, dir: &TempDir) {
+        match change {
+            Change::Edited => {
+                write(dir, "Use.elm", SWAPPED);
+                server
+                    .did_change(DidChangeTextDocumentParams {
+                        text_document: VersionedTextDocumentIdentifier::new(uri(dir, "Use.elm"), 2),
+                        content_changes: vec![TextDocumentContentChangeEvent {
+                            range: None,
+                            range_length: None,
+                            text: SWAPPED.into(),
+                        }],
+                    })
+                    .await;
+            }
+            Change::FilesChanged => {
+                write(dir, "Use.elm", SWAPPED);
+                let files = json!([{ "uri": uri(dir, "Use.elm"), "text": SWAPPED }]);
+                command(server, CMD_FILES_CHANGED, vec![files]).await;
+            }
+            Change::SyncWithDisk => {
+                write(dir, "Use.elm", SWAPPED);
+                command(server, CMD_SYNC_WITH_DISK, vec![]).await;
+            }
+            Change::Deleted => {
+                fs::remove_file(dir.path().join("src/Use.elm")).unwrap();
+                command(server, CMD_SYNC_WITH_DISK, vec![]).await;
+            }
+            Change::Renamed => {
+                rename_use(dir);
+                let (old, new) = (
+                    dir.path().join("src/Use.elm"),
+                    dir.path().join("src/Swapped.elm"),
+                );
+                command(
+                    server,
+                    CMD_NOTIFY_FILE_RENAMED,
+                    vec![json!(old), json!(new)],
+                )
+                .await;
+            }
+            Change::RenamedOnDisk => {
+                rename_use(dir);
+                command(server, CMD_SYNC_WITH_DISK, vec![]).await;
+            }
+        }
+    }
+
+    /// `Use` renamed to `Swapped`, in a file of that name, with the fields swapped
+    fn rename_use(dir: &TempDir) {
+        fs::remove_file(dir.path().join("src/Use.elm")).unwrap();
+        write(
+            dir,
+            "Swapped.elm",
+            &SWAPPED.replacen("module Use", "module Swapped", 1),
+        );
+    }
+
+    /// Warm the memo with every request, change the project with `change`,
+    /// and compare the answers with those of a server that starts now
+    async fn answers_follow(change: Change, user: &str) {
+        let dir = project();
+        let warm = server(dir.path()).await;
+        warm.did_open(DidOpenTextDocumentParams {
+            text_document: TextDocumentItem::new(uri(&dir, "Use.elm"), "elm".into(), 1, USE.into()),
+        })
+        .await;
+        let before = answers(&warm, &dir, "Use.elm").await;
+        assert!(answered(&before, true), "{before}");
+        assert_eq!(before, answers(&warm, &dir, "Use.elm").await);
+        // The text before the change stays alive, as an earlier request on
+        // another thread can hold it, so that nothing drops its memo for the
+        // reason that nothing else holds it
+        let _earlier = warm.with_workspace(|ws| Ok(ws.source_arc(uri(&dir, "Use.elm").as_str())));
+        apply(change, &warm, &dir).await;
+        let after = answers(&warm, &dir, user).await;
+        // `Item` holds no use of a field at the place of the definition asked
+        assert!(answered(&after, user != "Item.elm"), "{after}");
+        assert_eq!(after, answers_of_a_copy(&dir, user).await);
+        assert_ne!(after, before, "the change does not change the answers");
+    }
+
+    #[tokio::test]
+    async fn answers_follow_a_did_change() {
+        answers_follow(Change::Edited, "Use.elm").await;
+    }
+
+    #[tokio::test]
+    async fn answers_follow_files_changed() {
+        answers_follow(Change::FilesChanged, "Use.elm").await;
+    }
+
+    #[tokio::test]
+    async fn answers_follow_a_sync_with_disk() {
+        answers_follow(Change::SyncWithDisk, "Use.elm").await;
+    }
+
+    #[tokio::test]
+    async fn answers_follow_a_deleted_file() {
+        answers_follow(Change::Deleted, "Item.elm").await;
+    }
+
+    #[tokio::test]
+    async fn answers_follow_a_renamed_file() {
+        answers_follow(Change::Renamed, "Swapped.elm").await;
+    }
+
+    #[tokio::test]
+    async fn answers_follow_a_file_renamed_on_disk() {
+        answers_follow(Change::RenamedOnDisk, "Swapped.elm").await;
+    }
+
+    /// Each field request hands the index's cache to the inference: the first
+    /// one of an index runs alone, and the second starts the index's
+    /// inference thread
+    #[tokio::test]
+    async fn each_field_request_runs_on_the_inference_thread_of_its_index() {
+        for request in ["remove", "rename", "references", "definition"] {
+            let dir = project();
+            let server = server(dir.path()).await;
+            let item = uri(&dir, "Item.elm");
+            for _ in 0..2 {
+                let answered = match request {
+                    "remove" => {
+                        let field = vec![json!(item), json!(4), json!(6)];
+                        command(&server, CMD_PREPARE_REMOVE_FIELD, field).await["success"] == true
+                    }
+                    "rename" => server
+                        .rename(RenameParams {
+                            text_document_position: at(&item, 4, 6),
+                            new_name: "name".to_string(),
+                            work_done_progress_params: Default::default(),
+                        })
+                        .await
+                        .is_ok_and(|edit| edit.is_some()),
+                    "references" => server
+                        .references(ReferenceParams {
+                            text_document_position: at(&item, 4, 6),
+                            work_done_progress_params: Default::default(),
+                            partial_result_params: Default::default(),
+                            context: ReferenceContext {
+                                include_declaration: true,
+                            },
+                        })
+                        .await
+                        .is_ok_and(|places| places.is_some()),
+                    _ => server
+                        .goto_definition(GotoDefinitionParams {
+                            text_document_position_params: at(&uri(&dir, "Use.elm"), 7, 9),
+                            work_done_progress_params: Default::default(),
+                            partial_result_params: Default::default(),
+                        })
+                        .await
+                        .is_ok_and(|found| found.is_some()),
+                };
+                assert!(answered, "{request}");
+            }
+            let started = server
+                .with_workspace(|ws| Ok(ws.inference_cache.threads_started()))
+                .unwrap();
+            assert_eq!(started, 1, "{request}");
+        }
+    }
+
+    /// Field requests of two servers and of two fields, all at once, answer
+    /// as they do one after the other
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn interleaved_field_requests_answer_as_alone() {
+        let (one, other) = (project(), project());
+        write(&other, "Use.elm", SWAPPED);
+        let servers = [
+            Arc::new(server(one.path()).await),
+            Arc::new(server(other.path()).await),
+        ];
+        let dirs = [Arc::new(one), Arc::new(other)];
+        let alone = [
+            answers(&servers[0], &dirs[0], "Use.elm").await,
+            answers(&servers[1], &dirs[1], "Use.elm").await,
+        ];
+        let price = |dir: &TempDir| vec![json!(uri(dir, "Item.elm")), json!(5), json!(6)];
+        let price_alone = command(&servers[0], CMD_PREPARE_REMOVE_FIELD, price(&dirs[0])).await;
+        assert!(alone.iter().all(|a| answered(a, true)), "{alone:?}");
+        assert_eq!(price_alone["success"], true, "{price_alone}");
+        let mut running = Vec::new();
+        for round in 0..8 {
+            let (server, dir) = (
+                Arc::clone(&servers[round % 2]),
+                Arc::clone(&dirs[round % 2]),
+            );
+            let expected = alone[round % 2].clone();
+            running.push(tokio::spawn(async move {
+                assert_eq!(answers(&server, &dir, "Use.elm").await, expected);
+            }));
+            let (server, dir) = (Arc::clone(&servers[0]), Arc::clone(&dirs[0]));
+            let expected = price_alone.clone();
+            running.push(tokio::spawn(async move {
+                assert_eq!(
+                    command(&server, CMD_PREPARE_REMOVE_FIELD, price(&dir)).await,
+                    expected
+                );
+            }));
+        }
+        for task in running {
+            task.await.unwrap();
         }
     }
 }

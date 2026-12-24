@@ -11,7 +11,7 @@ use walkdir::WalkDir;
 
 use crate::document::ElmSymbol;
 use crate::elm_scan::{scan_elm_file, ScannedFile};
-use crate::field_inference::PackageCache;
+use crate::field_inference::InferenceCache;
 use crate::parallel::in_parallel;
 use crate::parser::{child_of_kind, range_of, ElmParser, TreeCache};
 use symbol_table::SymbolTable;
@@ -564,13 +564,14 @@ pub struct Workspace {
     pub parser: ElmParser,
     /// The text of each file of the index, by its URI (no persistent syntax trees).
     sources: HashMap<String, Arc<str>>,
-    /// Bounded LRU cache of syntax trees parsed on demand.
-    tree_cache: Mutex<TreeCache>,
+    /// Bounded LRU cache of syntax trees parsed on demand, shared with the
+    /// field inference, which runs on a thread of its own.
+    tree_cache: Arc<Mutex<TreeCache>>,
     pub is_lamdera_project: bool,
     /// Symbols from external packages (indexed lazily on first lookup)
     external_symbols: OnceLock<HashMap<String, Vec<GlobalSymbol>>>,
-    /// Cached parsed Elm package modules shared across field inference calls
-    pub(crate) package_cache: PackageCache,
+    /// What the field operations keep between requests on this index, see `InferenceCache`
+    pub(crate) inference_cache: Arc<InferenceCache>,
     /// The source files as the index last read them
     file_stamps: HashMap<PathBuf, Option<FileStamp>>,
     /// elm.json as it was read, or `None` when there was none
@@ -602,10 +603,10 @@ impl Workspace {
             module_at: HashMap::new(),
             parser: ElmParser::new(),
             sources: HashMap::new(),
-            tree_cache: Mutex::new(TreeCache::default()),
+            tree_cache: Arc::new(Mutex::new(TreeCache::default())),
             is_lamdera_project: false,
             external_symbols: OnceLock::new(),
-            package_cache: PackageCache::default(),
+            inference_cache: Arc::new(InferenceCache::default()),
             file_stamps: HashMap::new(),
             elm_json_text: None,
             listed_source_dirs: Vec::new(),
