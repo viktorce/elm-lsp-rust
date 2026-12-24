@@ -6,7 +6,6 @@
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { CallToolRequestSchema, ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
 import { randomUUID } from "crypto";
 import { createServer as createHttpServer } from "http";
@@ -230,7 +229,7 @@ function sendJsonError(res, status, code, message) {
   res.end(JSON.stringify({ jsonrpc: "2.0", error: { code, message }, id: null }));
 }
 
-async function handleHttpRequest(req, res, transports, { serverOptions, transportOptions }) {
+async function handleHttpRequest(req, res, transports, { Transport, serverOptions, transportOptions }) {
   if (!req.url || !req.url.startsWith("/mcp")) {
     res.statusCode = 404;
     res.end("Not found");
@@ -255,7 +254,7 @@ async function handleHttpRequest(req, res, transports, { serverOptions, transpor
     let transport;
 
     if (isInit) {
-      transport = new StreamableHTTPServerTransport({
+      transport = new Transport({
         ...transportOptions,
         sessionIdGenerator: () => randomUUID(),
         onsessioninitialized: (sessionId) => {
@@ -334,7 +333,9 @@ function loopbackGuard(address, host, port) {
 
 async function startHttpServer({ host, port, serverOptions }) {
   const transports = new Map();
-  const options = { serverOptions, transportOptions: {} };
+  // Loaded here, as a server over stdio, which most are, has no use for it
+  const { StreamableHTTPServerTransport: Transport } = await import("@modelcontextprotocol/sdk/server/streamableHttp.js");
+  const options = { Transport, serverOptions, transportOptions: {} };
   const server = createHttpServer((req, res) => {
     handleHttpRequest(req, res, transports, options).catch((error) => {
       console.error("MCP HTTP server error:", error);

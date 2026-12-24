@@ -2243,6 +2243,7 @@ fn rewrite_all(types: &[Type], replace: &mut dyn FnMut(&Type) -> Option<Type>) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::packages::Packages;
 
     const SHAPES: &str = "module Shapes exposing (..)\n\n\ntype alias Size =\n    { width : Float\n    , height : Float\n    }\n\n\ntype alias Box =\n    { size : Size\n    , width : Int\n    }\n";
 
@@ -2466,18 +2467,14 @@ pong record =
 
     /// The fake packages, written to a directory of the test `test`, which
     /// the test removes
-    fn packages(test: &str) -> (std::path::PathBuf, HashMap<String, std::path::PathBuf>) {
+    fn packages(test: &str) -> (std::path::PathBuf, Arc<Packages>) {
         let directory = std::env::temp_dir().join(format!("elm-lsp-{test}-{}", std::process::id()));
         std::fs::create_dir_all(&directory).unwrap();
-        let modules = PACKAGES
-            .iter()
-            .map(|(module, source)| {
-                let path = directory.join(format!("{module}.elm"));
-                std::fs::write(&path, source).unwrap();
-                (module.to_string(), path)
-            })
-            .collect();
-        (directory, modules)
+        for (module, source) in PACKAGES {
+            std::fs::write(directory.join(format!("{module}.elm")), source).unwrap();
+        }
+        let packages = Arc::new(Packages::new(vec![directory.clone()]));
+        (directory, packages)
     }
 
     const PIPES: &str = r#"module Pipes exposing (..)
@@ -2844,10 +2841,10 @@ noted kind =
     in
     [ make 3 ]
 "#;
-        let (directory, modules) = packages("results");
+        let (directory, packages) = packages("results");
         let mut checker = TypeChecker::new();
         checker.index_file("file:///Log.elm", LOG);
-        checker.know_packages(&modules);
+        checker.know_packages(packages);
         let alias_of = |written: &str| {
             let at = LOG.find(written).unwrap() + 2;
             let tree = checker.get_tree("file:///Log.elm").unwrap();
@@ -3015,7 +3012,7 @@ elder person =
 
     #[test]
     fn test_a_field_is_told_through_the_annotations_of_packages_and_pipelines() {
-        let (directory, modules) = packages("packages");
+        let (directory, packages) = packages("packages");
         let mut checker = TypeChecker::new();
         checker.index_file("file:///Shapes.elm", SHAPES);
         let files = [
@@ -3025,7 +3022,7 @@ elder person =
         for (uri, source) in files {
             checker.index_file(uri, source);
         }
-        checker.know_packages(&modules);
+        checker.know_packages(packages);
         let alias_of = |written: &str| {
             let (uri, source) = files
                 .into_iter()

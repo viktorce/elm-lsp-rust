@@ -4,15 +4,18 @@
 //! finding field usages across the workspace.
 
 use std::collections::HashMap;
+use std::sync::Arc;
+
 use tower_lsp::lsp_types::*;
 
 use crate::binder::BoundSymbolKind;
+use crate::parallel;
 use crate::pattern_scope::{name_taken, pattern_scope, variable_uses};
 use crate::type_checker::{FieldDefinition, TargetTypeAlias};
 
 use super::{
-    FieldInfo, FieldUsage, FieldUsageType, RecordLeftBehind, RemoveFieldResult, SymbolReference,
-    Workspace,
+    ElmModule, FieldInfo, FieldUsage, FieldUsageType, RecordLeftBehind, RemoveFieldResult,
+    SymbolReference, Workspace,
 };
 
 impl Workspace {
@@ -24,57 +27,44 @@ impl Workspace {
     ) -> Vec<FieldUsage> {
         let mut usages = Vec::new();
 
-        // Get all field references using the type checker
+        // Get all field references using the type checker, file by file
         let references = self.find_field_references(field_name, definition);
-
-        for r in &references {
+        for in_file in references.chunk_by(|a, b| a.uri == b.uri) {
+            let uri = &in_file[0].uri;
             // Skip Evergreen migration files
-            if r.uri.path().contains("/Evergreen/") {
+            if uri.path().contains("/Evergreen/") {
                 continue;
             }
-
-            let path = match r.uri.to_file_path() {
-                Ok(p) => p,
-                Err(_) => continue,
+            let (Some(tree), Some(content)) = (
+                self.type_checker.get_tree(uri.as_str()),
+                self.type_checker.get_source(uri.as_str()),
+            ) else {
+                continue;
             };
+            let lines: Vec<&str> = content.lines().collect();
+            let module_name = self.declared_module_name(uri).unwrap_or_default();
 
-            let content = match std::fs::read_to_string(&path) {
-                Ok(c) => c,
-                Err(_) => continue,
-            };
+            for r in in_file {
+                // A use of the variable that a record pattern binds is told apart by
+                // the reference itself, as a use is anywhere a value goes
+                let (usage_type, full_range, replacement_text) =
+                    if r.kind == Some(BoundSymbolKind::FunctionParameter) {
+                        (FieldUsageType::PatternVariable, Some(r.range), None)
+                    } else {
+                        self.classify_field_usage(tree, content, r.range.start, field_name)
+                    };
 
-            // A use of the variable that a record pattern binds is told apart by
-            // the reference itself, as a use is anywhere a value goes
-            let (usage_type, full_range, replacement_text) =
-                if r.kind == Some(BoundSymbolKind::FunctionParameter) {
-                    (FieldUsageType::PatternVariable, Some(r.range), None)
-                } else {
-                    self.classify_field_usage(&content, r.range.start, field_name)
-                };
-
-            // Get context line
-            let context = content
-                .lines()
-                .nth(r.range.start.line as usize)
-                .map(|l| l.trim().to_string())
-                .unwrap_or_default();
-
-            // Get module name
-            let module_name = self
-                .find_module_by_path(&path)
-                .map(|m| m.module_name.clone())
-                .unwrap_or_default();
-
-            usages.push(FieldUsage {
-                uri: r.uri.to_string(),
-                line: r.range.start.line,
-                character: r.range.start.character,
-                usage_type,
-                context,
-                module_name,
-                full_range,
-                replacement_text,
-            });
+                usages.push(FieldUsage {
+                    uri: r.uri.to_string(),
+                    line: r.range.start.line,
+                    character: r.range.start.character,
+                    usage_type,
+                    context: trimmed_line(&lines, r.range.start.line),
+                    module_name: module_name.to_string(),
+                    full_range,
+                    replacement_text,
+                });
+            }
         }
 
         usages
@@ -84,17 +74,11 @@ impl Workspace {
     /// Returns (usage_type, range, optional_replacement_text)
     fn classify_field_usage(
         &self,
+        tree: &tree_sitter::Tree,
         content: &str,
         position: Position,
         field_name: &str,
     ) -> (FieldUsageType, Option<Range>, Option<String>) {
-        let tree = match self.parser.parse(content) {
-            Some(t) => t,
-            None => {
-                return (FieldUsageType::FieldAccess, None, None);
-            }
-        };
-
         let point = tree_sitter::Point {
             row: position.line as usize,
             column: position.character as usize,
@@ -255,10 +239,8 @@ impl Workspace {
         character: u32,
     ) -> Option<(String, String, Vec<String>, Vec<FieldUsage>)> {
         // Find the field at this position
-        let path = uri.to_file_path().ok()?;
-        let content = std::fs::read_to_string(&path).ok()?;
-
-        let tree = self.parser.parse(&content)?;
+        let tree = self.type_checker.get_tree(uri.as_str())?;
+        let content = self.type_checker.get_source(uri.as_str())?;
         let point = tree_sitter::Point {
             row: line as usize,
             column: character as usize,
@@ -268,12 +250,12 @@ impl Workspace {
 
         // Find the type alias and field name
         let (type_alias_name, field_name, all_fields) =
-            self.find_field_at_position(node, &content)?;
+            self.find_field_at_position(node, content)?;
 
         // Get field definition
         let definition = self
             .type_checker
-            .find_field_definition(uri.as_str(), node, &content)?;
+            .find_field_definition(uri.as_str(), node, content)?;
 
         // Get all usages
         let mut usages = self.get_field_usages(&field_name, &definition);
@@ -315,7 +297,7 @@ impl Workspace {
         ) else {
             return Vec::new();
         };
-        let mut files: HashMap<Url, Option<(String, tree_sitter::Tree)>> = HashMap::new();
+        let mut files: HashMap<Arc<Url>, Option<(tree_sitter::Tree, &str)>> = HashMap::new();
         let mut usages = Vec::new();
         for reference in self.find_module_aware_references(alias, module, uri, None) {
             if reference.kind != Some(BoundSymbolKind::UnionConstructor)
@@ -323,12 +305,10 @@ impl Workspace {
             {
                 continue;
             }
-            let file = files.entry(reference.uri.clone()).or_insert_with(|| {
-                let content = std::fs::read_to_string(reference.uri.to_file_path().ok()?).ok()?;
-                let tree = self.parser.parse(&content)?;
-                Some((content, tree))
-            });
-            let Some((content, tree)) = file.as_ref() else {
+            let file = files
+                .entry(reference.uri.clone())
+                .or_insert_with(|| self.type_checker.read_tree(reference.uri.as_str()));
+            let Some((tree, content)) = file else {
                 continue;
             };
             let point = tree_sitter::Point::new(
@@ -666,7 +646,7 @@ impl Workspace {
                 };
                 if let Ok(def_uri) = Url::parse(&definition.uri) {
                     references.push(SymbolReference {
-                        uri: def_uri,
+                        uri: Arc::new(def_uri),
                         range,
                         is_definition: true,
                         kind: Some(BoundSymbolKind::FieldType),
@@ -677,18 +657,7 @@ impl Workspace {
         }
 
         // Search through all indexed files for field usages
-        for (_module, file_uri) in self.iter_non_evergreen_modules() {
-            // Use cached tree and source for correct node IDs
-            let tree = match self.type_checker.get_tree(file_uri.as_str()) {
-                Some(t) => t,
-                None => continue,
-            };
-
-            let content = match self.type_checker.get_source(file_uri.as_str()) {
-                Some(c) => c,
-                None => continue,
-            };
-
+        for (file_uri, tree, content) in self.files_that_write(field_name) {
             // Find all field usages in this file
             let usages = Self::find_field_usages_in_tree(tree, content, field_name);
 
@@ -706,7 +675,7 @@ impl Workspace {
                 }
                 let is_record_pattern = node.parent().map(|p| p.kind()) == Some("record_pattern");
                 references.push(SymbolReference {
-                    uri: file_uri.clone(),
+                    uri: Arc::clone(file_uri),
                     range: node_range(node),
                     is_definition: false,
                     kind: Some(if is_record_pattern {
@@ -721,7 +690,7 @@ impl Workspace {
                 if let Some(scope) = is_record_pattern.then(|| pattern_scope(node)).flatten() {
                     for variable in variable_uses(scope, field_name, content) {
                         references.push(SymbolReference {
-                            uri: file_uri.clone(),
+                            uri: Arc::clone(file_uri),
                             range: node_range(variable),
                             is_definition: false,
                             kind: Some(BoundSymbolKind::FunctionParameter),
@@ -734,6 +703,26 @@ impl Workspace {
 
         Self::deduplicate_references(&mut references);
         references
+    }
+
+    /// The files, no Evergreen snapshots, whose text has `name` in it, each
+    /// with its tree and its text. A name is written where it is used, so no
+    /// other file has to be parsed.
+    fn files_that_write(
+        &self,
+        name: &str,
+    ) -> impl Iterator<Item = (&Arc<Url>, &tree_sitter::Tree, &str)> {
+        let modules: Vec<&ElmModule> = self.iter_non_evergreen_modules().collect();
+        let read = parallel::map(&modules, |module| {
+            let uri = module.uri.as_str();
+            let source = self.type_checker.get_source(uri)?;
+            let tree = source
+                .contains(name)
+                .then(|| self.type_checker.get_tree(uri))
+                .flatten()?;
+            Some((&module.uri, tree, source))
+        });
+        read.into_iter().flatten()
     }
 
     /// The field that the field name `node` of the file `uri` is of. With a
@@ -766,13 +755,7 @@ impl Workspace {
             return Vec::new();
         };
         let mut left = Vec::new();
-        for (_module, file_uri) in self.iter_non_evergreen_modules() {
-            let (Some(tree), Some(content)) = (
-                self.type_checker.get_tree(file_uri.as_str()),
-                self.type_checker.get_source(file_uri.as_str()),
-            ) else {
-                continue;
-            };
+        for (file_uri, tree, content) in self.files_that_write(&definition.name) {
             for node in Self::find_field_usages_in_tree(tree, content, &definition.name) {
                 let Some(field) = node.parent().filter(|field| field.kind() == "field_type") else {
                     continue;
@@ -971,6 +954,14 @@ fn holds_name(content: &str, name: &str) -> bool {
         let after = content[at + name.len()..].chars().next();
         !before.is_some_and(|c| in_name(c) || c == '.') && !after.is_some_and(in_name)
     })
+}
+
+/// A line of a file without the space around it, to show a use in its context
+pub(super) fn trimmed_line(lines: &[&str], at: u32) -> String {
+    lines
+        .get(at as usize)
+        .map(|line| line.trim().to_string())
+        .unwrap_or_default()
 }
 
 /// Whether the range `outer` holds the range `inner`

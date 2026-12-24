@@ -4,7 +4,8 @@ use tracing_subscriber::EnvFilter;
 
 use elm_lsp::server::ElmLanguageServer;
 
-#[tokio::main]
+// One client and one message at a time, so one thread has all the work there is
+#[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::from_default_env())

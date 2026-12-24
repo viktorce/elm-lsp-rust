@@ -2,7 +2,7 @@
 //! name that nothing in the file brings, and the exposing of a declaration
 //! that its module does not expose.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use tower_lsp::lsp_types::{Position, Range, SymbolKind, TextEdit, Url};
 use tree_sitter::{Node, Point, Tree};
@@ -178,13 +178,13 @@ impl Workspace {
                 ExposingInfo::All => declarations().is_none_or(|declarations| {
                     declarations.item_for(name, role).is_some_and(|item| {
                         self.exposing_of(module)
-                            .is_none_or(|exposing| exposes_item(&exposing, &item))
+                            .is_none_or(|exposing| exposes_item(exposing, &item))
                     })
                 }),
                 // A list tells a value or a type by itself, and a variant with what declares it
                 ExposingInfo::Explicit(items) => {
                     let declarations = (role == Role::Constructor).then(declarations).flatten();
-                    !listed(items, name, role, declarations.as_ref()).is_empty()
+                    !listed(items, name, role, declarations.as_deref()).is_empty()
                 }
             }
         })
@@ -196,11 +196,10 @@ impl Workspace {
     fn providers(&self, name: &str, role: Role, own: &str) -> Vec<(String, String)> {
         let mut found: BTreeMap<String, String> = BTreeMap::new();
         let mut packages: BTreeMap<String, String> = BTreeMap::new();
-        let mut exposed: HashMap<String, Option<ExposingInfo>> = HashMap::new();
-        let candidates = [&self.symbols, &self.external_symbols]
+        let candidates = self
+            .get_symbols(name)
             .into_iter()
-            .filter_map(|index| index.get(name))
-            .flatten();
+            .chain(self.packages.declarations(name));
         for symbol in candidates {
             let fits = match role {
                 Role::Value => matches!(symbol.kind, SymbolKind::FUNCTION | SymbolKind::INTERFACE),
@@ -212,31 +211,26 @@ impl Workspace {
                 Role::Operator => false,
             };
             let module = &symbol.module_name;
-            if !fits || module == own || is_evergreen(&symbol.definition_uri) {
+            if !fits || **module == *own || is_evergreen(&symbol.definition_uri) {
                 continue;
             }
-            let exposing = exposed
-                .entry(module.clone())
-                .or_insert_with(|| self.exposing_of(module));
-            let is_exposed = exposing.as_ref().is_some_and(|exposing| match role {
+            let is_exposed = self.exposing_of(module).is_some_and(|exposing| match role {
                 Role::Value => exposing.exposes_value(name),
                 _ => exposing.exposes_type(name),
             });
             if is_exposed {
-                let into = if self.modules.contains_key(module) {
+                let into = if self.modules.contains_key(&**module) {
                     &mut found
                 } else {
                     &mut packages
                 };
-                into.insert(module.clone(), name.to_string());
+                into.insert(module.to_string(), name.to_string());
             }
         }
         // A variant, which the index keeps with its type
         if role == Role::Constructor {
-            for module in self.modules.values() {
-                if module.module_name == own
-                    || module.path.to_string_lossy().contains("/Evergreen/")
-                {
+            for module in self.iter_non_evergreen_modules() {
+                if module.module_name == own {
                     continue;
                 }
                 let open = module.symbols.iter().find(|symbol| {
@@ -263,13 +257,11 @@ impl Workspace {
 
     /// What the module named `module` exposes: one of the project's, or one
     /// of a package's
-    pub(super) fn exposing_of(&self, module: &str) -> Option<ExposingInfo> {
-        if let Some(found) = self.modules.get(module) {
-            return Some(found.exposing.clone());
+    pub(super) fn exposing_of(&self, module: &str) -> Option<&ExposingInfo> {
+        match self.modules.get(module) {
+            Some(found) => Some(&found.exposing),
+            None => self.packages.module(module)?.exposing(),
         }
-        let source = std::fs::read_to_string(self.external_modules.get(module)?).ok()?;
-        let tree = self.parser.parse(&source)?;
-        Some(module_header::exposing(&tree, &source))
     }
 }
 
