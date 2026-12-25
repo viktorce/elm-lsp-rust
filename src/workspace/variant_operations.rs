@@ -4,6 +4,7 @@
 //! finding variant usages across the workspace.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 use tower_lsp::lsp_types::*;
 
 use super::move_function::collect_kind;
@@ -491,10 +492,15 @@ impl Workspace {
         }
     }
 
-    /// A file's text and its parse tree
-    fn read_and_parse(&self, uri: &Url) -> Option<(String, tree_sitter::Tree)> {
+    /// A file's text, as the disk has it, and its parse tree
+    fn read_and_parse(&self, uri: &Url) -> Option<(String, Arc<tree_sitter::Tree>)> {
         let content = self.read_file_content(uri)?;
-        let tree = self.parser.parse(&content)?;
+        let indexed = self.source_arc(uri.as_str());
+        let tree = if indexed.is_some_and(|source| *source == *content) {
+            self.parse_uri(uri.as_str())?.0
+        } else {
+            Arc::new(self.parser.parse(&content)?)
+        };
         Some((content, tree))
     }
 

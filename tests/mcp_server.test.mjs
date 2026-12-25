@@ -701,6 +701,41 @@ test("a function is not moved to a module that has its name already, nor to a co
   assert.deepEqual(sourcesOf(project), before);
 });
 
+test("a moved function names what packages expose, below aliases that modules share as well", async (t) => {
+  const wrap = [
+    ...["module Wrap exposing (left, page, shown, wrapped)", "", "import Browser exposing (Document)", "import Html as H exposing (Html)", "import Json.Decode exposing (Error(..))", "import ListMore as List", "", ""],
+    ...["shown : Error -> String", "shown error =", "    case error of", "        Failure words _ ->", '            String.concat (List.concatMap List.singleton (List.twice words))', "", "        _ ->", "            Maybe.withDefault \"\" (Just \"\")", "", ""],
+    ...["page : List (Html msg) -> Document msg", "page body =", '    Document "" body', "", ""],
+    ...["wrapped : String -> Html msg", "wrapped words =", "    H.div [] [ H.text words ]", "", ""],
+    "left = 1",
+  ];
+  const { project, at, text } = moveProject(t, {
+    "ListMore.elm": ["module ListMore exposing (twice)", "", "", "twice : a -> List a", "twice item =", "    [ item, item ]"],
+    "Wrap.elm": wrap,
+    // Two modules go by Html here, and only one of them has a div or a text
+    "Target.elm": ["module Target exposing (..)", "", "import Html", "import Html.Attributes as Html", "", "", 'plain = Html.p [ Html.class "plain" ] []'],
+    "Caller.elm": ["module Caller exposing (all)", "", "import ListMore as Target", "import Target", "import Wrap", "", "", "all = ( Wrap.shown, Wrap.page, ( Wrap.wrapped, Target.twice, Target.plain ) )"],
+  });
+  const elmJson = JSON.parse(readFileSync(join(project, "elm.json"), "utf-8"));
+  const { direct, indirect } = elmJson.dependencies;
+  direct["elm/json"] = indirect["elm/json"];
+  delete indirect["elm/json"];
+  writeFileSync(join(project, "elm.json"), JSON.stringify(elmJson));
+  const client = await connect(t, { cwd: project });
+  for (const name of ["shown", "page", "wrapped"]) {
+    const moved = await callTool(client, "elm_move_function", { file_path: at("Wrap.elm"), name, target_module: at("Target.elm") });
+    assert.equal(moved.isError, false, moved.text);
+  }
+  const target = text("Target.elm");
+  assert.match(target, /^        Json\.Decode\.Failure words _ ->$/m);
+  assert.match(target, /\(List\.concatMap List\.singleton \(ListMore\.twice words\)\)$/m);
+  assert.match(target, /^            Maybe\.withDefault "" \(Just ""\)$/m);
+  assert.match(target, /^    Browser\.Document "" body$/m);
+  assert.match(target, /^    Html\.div \[\] \[ Html\.text words \]$/m);
+  assert.match(text("Caller.elm"), /^all = \( Target\.shown, Target\.page, \( Target\.wrapped, Target\.twice, Target\.plain \) \)$/m);
+  assert.deepEqual(await callTool(client, "elm_diagnostics", { file_path: at("Main.elm") }), { text: "No errors or warnings", isError: false });
+});
+
 test("every call of a moved function names its new module", async (t) => {
   const price = ["module Price exposing (Price, format)", "", "", "type alias Price =", "    Int", "", "", "format : Int -> String", "format cents =", '    String.fromInt cents ++ " cents"'];
   const shout = ["", "", "shout : String -> String", "shout words =", "    String.toUpper words"];
@@ -1266,6 +1301,59 @@ for (const [fate, settle] of [
   });
 }
 
+test("a renamed module takes its name in comments along and leaves the text of strings", async (t) => {
+  const project = copyFixture(t);
+  const file = join(project, "src/Notes.elm");
+  const module = (name) =>
+    [
+      ...["module Notes exposing (note, long)", "", `import ${name}`, "", ""],
+      ...[`{-| Says what ${name}.helper gives`, "-}", "note : String", "note =", `    -- ${name}.greet is another one of Utils. My.Utils.greet is none`],
+      ...[`    "Utils.helper: \\"Utils.helper\\" " ++ ${name}.helper "x" {- not ${name}.greet -} ++ ${name}.helper "Utils.elm"`, "", ""],
+      ...["long : String", "long =", '    """', "Utils.helper", `""" ++ ${name}.helper "y"`, ""],
+    ].join("\n");
+  writeFileSync(file, module("Utils"));
+  const client = await connect(t, { cwd: project });
+
+  const renamed = await callTool(client, "elm_rename_file", { file_path: join(project, "src/Utils.elm"), new_name: "Helpers.elm" });
+  assert.equal(renamed.isError, false, renamed.text);
+  assert.equal(readFileSync(file, "utf-8"), module("Helpers"));
+  assert.deepEqual(await callTool(client, "elm_diagnostics", { file_path: file }), { text: "No errors or warnings", isError: false });
+});
+
+test("a comment names a renamed module by all of its name, whichever way the file imports it", async (t) => {
+  const project = copyFixture(t);
+  const at = (name) => join(project, "src", name);
+  const files = (name) => ({
+    // The module itself, with a module below it
+    [`${name.replace(".", "/")}.elm`]: [`module ${name} exposing (Msg(..), view)`, "", `{-| ${name} shows ${name}.view, and Page.Home.Menu its menu -}`, "", "", "type Msg", "    = Opened", "", "", "view : String", "view =", '    "Page.Home"', ""],
+    "Page/Home/Menu.elm": ["module Page.Home.Menu exposing (view)", "", "", "view : String", "view =", '    "Page.Home.Menu"', ""],
+    "Aliased.elm": [
+      ...["module Aliased exposing (x)", "", `import ${name} as Home -- ${name}`, "import Page.Home.Menu", "", ""],
+      ...[`{-| ${name}.view, ${name}.Msg and ${name}. Not Page.Home.Menu, Page.Home.Menu.view, Page.Homes or Home.view -}`],
+      ...["x : String", "x =", '    Home.view ++ Page.Home.Menu.view ++ "Page.Home.view"', ""],
+    ],
+    // It does not import the module
+    "Apart.elm": ["module Apart exposing (z)", "", "", "z : String", "z =", "    -- Page.Home.view", '    "z"', ""],
+  });
+  mkdirSync(at("Page/Home"), { recursive: true });
+  for (const [name, lines] of Object.entries(files("Page.Home"))) writeFileSync(at(name), lines.join("\n"));
+  writeFileSync(at("Shared.elm"), ["module Shared exposing (y)", "", "import Aliased as Utils", "import Utils", "", "", "y : String", "y =", "    -- Utils.x", '    Utils.x ++ Utils.helper "y"', ""].join("\n"));
+  const client = await connect(t, { cwd: project });
+
+  const renamed = await callTool(client, "elm_rename_file", { file_path: at("Page/Home.elm"), new_name: "Start.elm" });
+  assert.equal(renamed.isError, false, renamed.text);
+  for (const [name, lines] of Object.entries(files("Page.Start"))) {
+    assert.equal(readFileSync(at(name), "utf-8"), lines.join("\n"), name);
+  }
+  assert.deepEqual(await callTool(client, "elm_diagnostics", { file_path: at("Aliased.elm") }), { text: "No errors or warnings", isError: false });
+
+  // Two imports go by the name: the comment does not tell which it means
+  const other = await callTool(client, "elm_rename_file", { file_path: at("Utils.elm"), new_name: "Helpers.elm" });
+  assert.equal(other.isError, false, other.text);
+  assert.match(readFileSync(at("Shared.elm"), "utf-8"), /^import Aliased as Utils\nimport Helpers$[^]*^    -- Utils\.x\n    Utils\.x \+\+ Helpers\.helper "y"$/m);
+  assert.deepEqual(await callTool(client, "elm_diagnostics", { file_path: at("Shared.elm") }), { text: "No errors or warnings", isError: false });
+});
+
 test("a module is renamed on lines that hold letters outside ASCII", async (t) => {
   const project = copyFixture(t);
   const at = (name) => join(project, "src", name);
@@ -1429,6 +1517,72 @@ test("a removed field takes nothing else along", async (t) => {
   assert.equal((await remove(3, "age")).isError, false);
   const left = lines.join("\n").replace(person, "type alias Person = { name : String }").replace("    { kind : String\n    , legs", "    { legs").replace('    { kind = "dog"\n    , legs', "    { legs");
   assert.equal(readFileSync(file, "utf-8"), left);
+});
+
+// A module whose variants hold records, and the text of its file after an edit of the lines
+const FORMS = [
+  ...["module Forms exposing (Form(..), clear, label, load, start)", "", ""],
+  ...["type Form", "    = Empty { note : String, tries : Int }", "    | Filled { note : String, name : String, size : { note : Int, wide : Int } }", "", ""],
+  ...["start : Form", "start =", '    Empty { note = "", tries = 0 }', "", ""],
+  ...["load : String -> Form -> Form", "load name form =", "    case form of", "        Empty { note } ->", "            Filled { note = note, name = name, size = { note = 1, wide = 2 } }", ""],
+  ...["        Filled filled ->", '            Filled { filled | note = filled.note ++ "!", name = name }', "", ""],
+  ...["label : Form -> String", "label form =", "    case form of", "        Empty empty ->", "            empty.note", "", "        Filled { note, name } ->", "            note ++ name", "", ""],
+  ...["clear : { form : { note : String, on : Bool } } -> { note : String, on : Bool }", "clear { form } =", "    { form | on = False }"],
+];
+
+test("a field of a variant's record is renamed and removed without the field of that name in another record", async (t) => {
+  const { project, at, text } = moveProject(t, { "Forms.elm": FORMS });
+  const client = await connect(t, { cwd: project });
+  const compiles = async () => assert.deepEqual(await callTool(client, "elm_diagnostics", { file_path: at("Main.elm") }), { text: "No errors or warnings", isError: false });
+  await compiles();
+
+  // By its name the field is one of three, so the answer lists where they are
+  const several = await callTool(client, "elm_remove_field", { file_path: at("Forms.elm"), name: "note" });
+  assert.equal(several.isError, true);
+  assert.match(several.text, /note/);
+
+  const renamed = await callTool(client, "elm_rename_field", { file_path: at("Forms.elm"), line: 4, character: 14, old_name: "note", newName: "memo" });
+  assert.equal(renamed.isError, false, renamed.text);
+  const afterRename = FORMS.join("\n")
+    .replace("Empty { note : String", "Empty { memo : String")
+    .replace('Empty { note = ""', 'Empty { memo = ""')
+    .replace("Empty { note } ->", "Empty { memo } ->")
+    .replace("Filled { note = note,", "Filled { note = memo,")
+    .replace("empty.note", "empty.memo");
+  assert.equal(text("Forms.elm"), afterRename + "\n");
+  await compiles();
+
+  // tries is of one variant only, and is found by its name
+  const removed = await callTool(client, "elm_remove_field", { file_path: at("Forms.elm"), name: "tries" });
+  assert.equal(removed.isError, false, removed.text);
+  const afterRemoval = afterRename.replace(", tries : Int", "").replace(", tries = 0", "");
+  assert.equal(text("Forms.elm"), afterRemoval + "\n");
+  await compiles();
+
+  const last = await callTool(client, "elm_remove_field", { file_path: at("Forms.elm"), name: "memo" });
+  assert.equal(last.isError, true);
+  assert.match(last.text, /only field/);
+  assert.equal(text("Forms.elm"), afterRemoval + "\n");
+
+  // The variable that a pattern bound is the base of an update, where no expression but a name may stand
+  const line = afterRemoval.split("\n").findIndex((each) => each.startsWith("clear :"));
+  const form = await callTool(client, "elm_remove_field", { file_path: at("Forms.elm"), line, character: 10, field_name: "form" });
+  assert.equal(form.isError, true);
+  assert.equal(text("Forms.elm"), afterRemoval + "\n");
+});
+
+test("a removed field whose variable is the base of an update leaves an update that parses", async (t) => {
+  const page = [
+    ...["module Page exposing (Page, close)", "", ""],
+    ...["type alias Page =", "    { form : { note : String, on : Bool }", "    , title : String", "    }", "", ""],
+    ...["close : Page -> { note : String, on : Bool }", "close { form, title } =", "    { form | on = False, note = title }"],
+  ];
+  const { project, at, text } = moveProject(t, { "Page.elm": page });
+  const client = await connect(t, { cwd: project });
+  const removed = await callTool(client, "elm_remove_field", { file_path: at("Page.elm"), name: "form" });
+  assert.equal(removed.isError, false, removed.text);
+  assert.match(text("Page.elm"), /^close \{ title \} =\n    \(?Debug\.todo ".*"\)?$/m);
+  assert.deepEqual(await callTool(client, "elm_diagnostics", { file_path: at("Main.elm") }), { text: "No errors or warnings", isError: false });
 });
 
 test("a port module is renamed and moved like any other module", async (t) => {

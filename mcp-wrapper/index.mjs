@@ -251,10 +251,11 @@ function adjustExplicitPosition(filePath, line, character, symbol, toolName) {
 
 async function resolveWithAstLocate(toolName, mapped, symbol, container) {
   const kinds = LOCATE_INFO[toolName].kinds(symbol);
-  const matches = await locateDeclarations(mapped.file_path, symbol, kinds, container);
-  if (!matches) {
+  const located = await locateDeclarations(mapped.file_path, symbol, kinds, container);
+  if (!located) {
     throw new ToolError(`Could not parse ${mapped.file_path} to locate '${symbol}'. Pass 0-indexed line explicitly.`);
   }
+  const { matches, elsewhere } = located;
   if (matches.length === 1) {
     mapped.line = matches[0].line;
     mapped.character = matches[0].character;
@@ -275,7 +276,10 @@ async function resolveWithAstLocate(toolName, mapped, symbol, container) {
     throw new ToolError(`Multiple declarations of '${symbol}' in ${mapped.file_path} (0-indexed): ${choices}. ${hint}.`);
   }
   const scope = container ? ` in '${container}'` : "";
-  throw new ToolError(`Could not find declaration of '${symbol}'${scope} in ${mapped.file_path}. Pass 0-indexed line explicitly.`);
+  // A few of them: a name such as view is declared by many files
+  const others = elsewhere.length > 5 ? [...elsewhere.slice(0, 5), `${elsewhere.length - 5} more`] : elsewhere;
+  const hint = others.length > 0 ? `It is declared in ${others.join(", ")}: call the tool on that file` : "Pass 0-indexed line explicitly";
+  throw new ToolError(`Could not find declaration of '${symbol}'${scope} in ${mapped.file_path}. ${hint}.`);
 }
 
 // A command line the server does not understand

@@ -195,11 +195,13 @@ async function formatLeftovers(client, name) {
   }
 }
 
+// The declarations of a symbol in a file, and where it has none, the other files that declare it.
+// Null when the language server cannot read the file.
 export async function locateDeclarations(filePath, symbol, kinds, container) {
   const { client, uri } = await openElmFile(filePath);
   const res = await client.executeCommand("elm.locate", [uri, symbol, kinds, container ?? null]);
   if (!res || res.error || !Array.isArray(res.matches)) return null;
-  return res.matches;
+  return { matches: res.matches, elsewhere: res.elsewhere ?? [] };
 }
 
 async function finishRename({ client, workspaceRoot, kind, oldName, newName, typeName, changes }) {
@@ -585,7 +587,7 @@ export const tools = [
     kind: "variant",
     command: "elm.renameVariant",
     description:
-      "Rename a custom type variant (constructor) across the entire project. Fails if position is not on a variant.",
+      "Rename a custom type variant (constructor) across the entire project. The position can be on its declaration or on a use of it.",
     fileDescription: "Path to the Elm file containing the type definition",
   }),
 
@@ -593,14 +595,14 @@ export const tools = [
     kind: "type",
     command: "elm.renameType",
     description:
-      "Rename a type (custom type or type alias) across the entire project. Fails if position is not on a type definition.",
+      "Rename a type (custom type or type alias) across the entire project. The position can be on its definition or on a use of it.",
     fileDescription: "Path to the Elm file containing the type definition",
   }),
 
   renameTool({
     kind: "function",
     command: "elm.renameFunction",
-    description: "Rename a function across the entire project. Fails if position is not on a function definition.",
+    description: "Rename a function across the entire project. The position can be on its definition or on a use of it.",
     fileDescription: "Path to the Elm file containing the function",
   }),
 
@@ -860,7 +862,7 @@ export const tools = [
     name: "elm_rename_file",
     title: "Rename file",
     readOnly: false,
-    description: "Rename an Elm file and update its module declaration + all imports across the project, and its name in the exposed-modules of a package's elm.json",
+    description: "Rename an Elm file and update its module declaration + all imports and comments that name it across the project, and its name in the exposed-modules of a package's elm.json",
     input: {
       file_path: elmFile("Path to the Elm file to rename"),
       new_name: z.string().describe('New filename (just the name, e.g., "NewName.elm")'),
@@ -882,7 +884,7 @@ export const tools = [
     title: "Move file",
     readOnly: false,
     description:
-      "Move an Elm file to a new location and update its module declaration + all imports across the project, and its name in the exposed-modules of a package's elm.json",
+      "Move an Elm file to a new location and update its module declaration + all imports and comments that name it across the project, and its name in the exposed-modules of a package's elm.json",
     input: {
       file_path: elmFile("Path to the Elm file to move"),
       target_path: z
@@ -965,7 +967,7 @@ export const tools = [
     title: "Preview field removal",
     readOnly: true,
     description:
-      "Check if a field can be removed from a type alias. Returns field info, usage count, and other fields for reference. " +
+      "Check if a field can be removed from the record of a type alias or of a variant. Returns field info, usage count, and other fields for reference. " +
       "Field accesses will be replaced with Debug.todo, record patterns will have the field removed or become _ if it's the only field. " +
       REMOVE_FIELD_LIMITS,
     input: {
@@ -1007,7 +1009,7 @@ export const tools = [
 
       summary += result.canRemove
         ? `\n✓ Ready to remove. Use elm_remove_field to execute.`
-        : `\n⚠️ Cannot remove: This is the only field in the type alias.`;
+        : `\n⚠️ Cannot remove: This is the only field of the record.`;
       return summary;
     },
   },
@@ -1017,7 +1019,7 @@ export const tools = [
     title: "Remove field",
     readOnly: false,
     description:
-      "Remove a field from a type alias. Field accesses are replaced with Debug.todo, record patterns have the field removed " +
+      "Remove a field from the record of a type alias or of a variant. Field accesses are replaced with Debug.todo, record patterns have the field removed " +
       "(or become _ if it's the only field), and record literals/updates have the field removed. " +
       REMOVE_FIELD_LIMITS,
     input: {

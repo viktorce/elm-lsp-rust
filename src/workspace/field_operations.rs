@@ -18,10 +18,11 @@ use crate::parser::range_of;
 use super::{FieldUsage, FieldUsageType, Workspace};
 
 impl Workspace {
-    /// Prepare to remove a field: the alias, the field, all the fields of the
-    /// alias and the uses that the removal changes. `None` where no field of
-    /// a type alias stands at the position, and an error that says why where
-    /// the removal is not possible.
+    /// Prepare to remove a field: the type that declares it, the field, all the
+    /// fields of the alias, or of the variant that holds the record, and the
+    /// uses that the removal changes. `None` where no field that a type
+    /// declares stands at the position, and an error that says why where the
+    /// removal is not possible.
     #[allow(clippy::type_complexity)]
     pub fn prepare_remove_field(
         &self,
@@ -33,18 +34,22 @@ impl Workspace {
         let point = tree_sitter::Point::new(line as usize, character as usize);
         let node = tree.root_node().descendant_for_point_range(point, point)?;
         let field_name = field_name_at(node, &content)?.to_string();
-        let mut alias = node;
-        while alias.kind() != "type_alias_declaration" {
-            alias = alias.parent()?;
+        let mut holder = node;
+        while !matches!(holder.kind(), "type_alias_declaration" | "union_variant") {
+            holder = holder.parent()?;
         }
-        let type_alias_name = content[alias.child_by_field_name("name")?.byte_range()].to_string();
+        let declaration = match holder.kind() {
+            "union_variant" => holder.parent()?,
+            _ => holder,
+        };
+        let type_name = content[declaration.child_by_field_name("name")?.byte_range()].to_string();
         let mut all_fields = Vec::new();
-        collect_fields(alias, &content, &mut all_fields);
+        collect_fields(holder, &content, &mut all_fields);
         if let Some(variable) = type_variable_left_unused(node, &content) {
             return Some(Err(format!(
                 "Removing the field `{}` is not possible: it is the only field of {} at {}:{}:{} that uses the type variable `{}`, and the compiler does not let an alias keep a type variable that it does not use. Nothing was changed.",
                 field_name,
-                type_alias_name,
+                type_name,
                 uri.to_file_path()
                     .map(|path| path.display().to_string())
                     .unwrap_or_else(|_| uri.to_string()),
@@ -58,7 +63,7 @@ impl Workspace {
             remove_field(
                 modules,
                 dirs,
-                Some(&self.package_cache),
+                Some(&self.module_cache),
                 Some(&self.tree_cache),
                 uri.as_str(),
                 point,
@@ -66,7 +71,7 @@ impl Workspace {
         })?;
         Some(removal.and_then(|removal| {
             let usages = self.removal_usages(&field_name, &removal)?;
-            Ok((type_alias_name, field_name, all_fields, usages))
+            Ok((type_name, field_name, all_fields, usages))
         }))
     }
 
@@ -180,10 +185,19 @@ impl Workspace {
                     if node.parent().is_some_and(|p| p.has_error()) {
                         return None;
                     }
+                    // `Debug.todo` cannot be the base of an update, so it takes
+                    // the place of the whole of `{ form | name = "" }`
+                    let updated = node
+                        .parent()
+                        .filter(|base| base.kind() == "record_base_identifier")
+                        .and_then(|base| base.parent())
+                        .filter(|update| update.kind() == "record_expr");
                     Some(FieldUsage {
                         uri: edit.uri.clone(),
                         usage_type: FieldUsageType::PatternVariable,
-                        range: edit.range,
+                        range: updated.map_or(edit.range, |update| {
+                            to_range(update.start_position(), update.end_position())
+                        }),
                         replacement: todo.clone(),
                     })
                 }
@@ -349,7 +363,7 @@ impl Workspace {
         Ok(indexed.into_iter().map(|(_, u)| u).collect())
     }
 
-    /// The edits that remove a field from a type alias, from the uses that
+    /// The edits that remove a field from the record of a type, from the uses that
     /// `prepare_remove_field` found, and what they do in words
     pub fn remove_field(
         type_name: &str,
@@ -358,7 +372,7 @@ impl Workspace {
         usages: &[FieldUsage],
     ) -> Result<(String, HashMap<Url, Vec<TextEdit>>), String> {
         if total_fields <= 1 {
-            return Err("Cannot remove the only field from a type alias".to_string());
+            return Err("Cannot remove the only field of a record".to_string());
         }
 
         let mut changes: HashMap<Url, Vec<TextEdit>> = HashMap::new();
@@ -436,36 +450,6 @@ impl Workspace {
         Some((name.to_string(), range_of(node)))
     }
 
-    /// The directories of the packages that elm.json names, as the cache of
-    /// the compiler that builds the project holds them now. A build after the
-    /// server started can have brought them, so they are looked for at each call.
-    fn package_dirs(&self) -> Vec<PathBuf> {
-        let json = self.elm_json();
-        let caches = Self::package_caches(&json);
-        let mut dirs = Vec::new();
-        for section in ["dependencies", "test-dependencies"] {
-            let Some(listed) = json.get(section) else {
-                continue;
-            };
-            // An application lists direct and indirect ones, a package one list of ranges
-            let groups: Vec<&serde_json::Value> =
-                match (listed.get("direct"), listed.get("indirect")) {
-                    (None, None) => vec![listed],
-                    (direct, indirect) => direct.into_iter().chain(indirect).collect(),
-                };
-            for (name, version) in groups.iter().filter_map(|g| g.as_object()).flatten() {
-                dirs.extend(super::package_in(
-                    &caches,
-                    name,
-                    version.as_str().unwrap_or(""),
-                ));
-            }
-        }
-        dirs.sort();
-        dirs.dedup();
-        dirs
-    }
-
     /// The project's modules as the index holds them and the directories of
     /// its packages, which the field inference reads
     fn with_project_modules<T>(&self, run: impl FnOnce(&[SourceModule], &[PathBuf]) -> T) -> T {
@@ -485,7 +469,9 @@ impl Workspace {
                 })
             })
             .collect();
-        run(&modules, &self.package_dirs())
+        let mut package_dirs = self.package_dirs().to_vec();
+        package_dirs.sort();
+        run(&modules, &package_dirs)
     }
 
     /// The edits that rename the field at `position` to `new_name`, found by
@@ -502,7 +488,7 @@ impl Workspace {
             rename_field(
                 modules,
                 dirs,
-                Some(&self.package_cache),
+                Some(&self.module_cache),
                 Some(&self.tree_cache),
                 uri.as_str(),
                 point,
@@ -526,7 +512,7 @@ impl Workspace {
             field_references(
                 modules,
                 dirs,
-                Some(&self.package_cache),
+                Some(&self.module_cache),
                 Some(&self.tree_cache),
                 uri.as_str(),
                 point,
@@ -553,7 +539,7 @@ impl Workspace {
         let found = field_definition(
             &modules,
             &self.package_dirs(),
-            Some(&self.package_cache),
+            Some(&self.module_cache),
             Some(&self.tree_cache),
             uri.as_str(),
             point,
@@ -1445,5 +1431,42 @@ useIt =
             page_after6.contains("two model =\n    (Debug.todo \"FIXME: Field Removal: count\")"),
             "{page_after6}"
         );
+    }
+
+    /// What the inference keeps of a module's text serves no later text of it
+    #[test]
+    fn a_change_of_a_file_changes_what_the_next_field_rename_finds() {
+        let types = "module Types exposing (..)\n\n\ntype alias User =\n    { name : String }\n\n\ntype alias Pet =\n    { name : String }\n";
+        let page = "module Page exposing (..)\n\nimport Types exposing (..)\n\n\nshow : User -> String\nshow it =\n    it.name\n";
+        let (dir, mut workspace) = project(&[("Types.elm", types), ("Page.elm", page)]);
+        let places = |workspace: &Workspace| -> Vec<(bool, u32)> {
+            let at = Position::new(4, 6);
+            let found = workspace.rename_field_at(&uri_of(&dir, "Types.elm"), at, "title");
+            let mut places: Vec<(bool, u32)> = found
+                .unwrap()
+                .unwrap()
+                .iter()
+                .map(|place| {
+                    (
+                        place.uri.path().ends_with("Page.elm"),
+                        place.range.start.line,
+                    )
+                })
+                .collect();
+            places.sort();
+            places
+        };
+        assert_eq!(places(&workspace), [(false, 4), (true, 7)]);
+        assert_eq!(places(&workspace), [(false, 4), (true, 7)]);
+        workspace.update_file(
+            &uri_of(&dir, "Page.elm"),
+            &page.replace("User ->", "Pet ->"),
+        );
+        assert_eq!(places(&workspace), [(false, 4)]);
+        workspace.update_file(
+            &uri_of(&dir, "Page.elm"),
+            &page.replace("show it", "\nshow it"),
+        );
+        assert_eq!(places(&workspace), [(false, 4), (true, 8)]);
     }
 }

@@ -85,6 +85,19 @@ const SHELF = {
   "src/Tray.elm": ["module Tray exposing (isEmpty)", "", "", "isEmpty : Int -> Bool", "isEmpty count =", "    count == 0"],
 };
 
+const KINDS = {
+  "src/Main.elm": [
+    ...["module Main exposing (main)", "", "import Html", "import Shapes as S", "", ""],
+    ...["kindOf : Int -> S.Kind", "kindOf size =", "    if size == 0 then", "        S.Flat", "", "    else", "        S.Round", "", ""],
+    ...["main : Html.Html msg", "main =", "    let", "        shape =", "            S.Shape 1 2", "    in", "    case kindOf (S.area shape) of"],
+    ...["        S.Flat ->", '            Html.text "flat"', "", "        S.Round ->", '            Html.text "round"'],
+  ],
+  "src/Shapes.elm": [
+    ...["module Shapes exposing (Kind(..), Shape, area)", "", "", "type Kind", "    = Round", "    | Flat", "", ""],
+    ...["type alias Shape =", "    { width : Int, height : Int }", "", "", "area : Shape -> Int", "area shape =", "    shape.width * shape.height"],
+  ],
+};
+
 test("a function rename leaves another module's function of the same name as it is", async (t) => {
   const project = projectWith(t, SHELF);
   const client = await connect(t, { cwd: project });
@@ -198,6 +211,51 @@ const GREETING = {
     '    text (greeting (viaLet (viaCase Nothing ++ viaRecord { greeting = "x" } ++ viaAlias ( "a", "b" ))))',
   ],
 };
+
+test("a rename at a use renames the declaration that the name means there", async (t) => {
+  const project = projectWith(t, KINDS);
+  const client = await connect(t, { cwd: project });
+  const at = (part, name) => {
+    const line = KINDS["src/Main.elm"].findIndex((each) => each.includes(part));
+    const before = KINDS["src/Main.elm"][line].indexOf(part) + part.indexOf(name);
+    return [line, before];
+  };
+  const renamed = (path, changes) => changes.reduce((text, [from, to]) => text.replaceAll(from, to), asTexts(KINDS)[path]);
+  const renames = [
+    ["function", ...at("S.area shape", "area"), "area", "size"],
+    ["variant", ...at("S.Flat ->", "Flat"), "Flat", "Even"],
+    ["type", ...at("-> S.Kind", "Kind"), "Kind", "Sort"],
+    // The constructor of a record alias is its type
+    ["type", ...at("S.Shape 1", "Shape"), "Shape", "Figure"],
+  ];
+  for (const rest of renames) {
+    const [kind, line, character, oldName, newName] = rest;
+    const result = await rename(client, project, kind, "src/Main.elm", line, character, oldName, newName);
+    assert.equal(result.isError, false, result.text);
+  }
+  const changes = [["S.area", "S.size"], ["S.Flat", "S.Even"], ["S.Kind", "S.Sort"], ["S.Shape", "S.Figure"]];
+  assert.equal(textsOf(project, KINDS)["src/Main.elm"], renamed("src/Main.elm", changes));
+  const declared = [["(Kind(..), Shape, area)", "(Sort(..), Figure, size)"], ["type Kind", "type Sort"], ["| Flat", "| Even"], ["alias Shape", "alias Figure"], ["area : Shape", "size : Figure"], ["area shape", "size shape"]];
+  assert.equal(textsOf(project, KINDS)["src/Shapes.elm"], renamed("src/Shapes.elm", declared));
+  await assertCompiles(client, project, "src/Main.elm");
+
+  // A name of a package is none of the project's
+  const [line, character] = at("Html.text", "text");
+  const refused = await rename(client, project, "function", "src/Main.elm", line, character, "text", "words");
+  assert.equal(refused.isError, true);
+  assert.match(refused.text, /Position is not on a function/);
+});
+
+test("a name that its file does not declare is told with the files that do", async (t) => {
+  const project = projectWith(t, KINDS);
+  const client = await connect(t, { cwd: project });
+  const refused = await callTool(client, "elm_rename", { file: join(project, "src/Main.elm"), name: "area", newName: "size" });
+  assert.equal(refused.isError, true);
+  assert.match(refused.text, /^Could not find declaration of 'area' in .*Main\.elm\. It is declared in \S*src\/Shapes\.elm: call the tool on that file\.$/);
+  const unknown = await callTool(client, "elm_rename", { file: join(project, "src/Main.elm"), name: "volume", newName: "size" });
+  assert.match(unknown.text, /Pass 0-indexed line explicitly\.$/);
+  assert.deepEqual(textsOf(project, KINDS), asTexts(KINDS));
+});
 
 test("a function rename leaves a local variable of the function's name as it is", async (t) => {
   const project = projectWith(t, GREETING);

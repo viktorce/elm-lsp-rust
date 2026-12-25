@@ -1,7 +1,7 @@
 use icu_normalizer::ComposingNormalizerBorrowed;
 use icu_properties::{props::GeneralCategory, CodePointMapData};
 use serde::Serialize;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -10,8 +10,8 @@ use tower_lsp::lsp_types::*;
 use walkdir::WalkDir;
 
 use crate::document::ElmSymbol;
-use crate::elm_scan::{scan_elm_file, ScannedFile};
-use crate::field_inference::PackageCache;
+use crate::elm_scan::{contains_whole_word, scan_elm_file, ScannedFile};
+use crate::field_inference::ModuleCache;
 use crate::parallel::in_parallel;
 use crate::parser::{child_of_kind, range_of, ElmParser, TreeCache};
 use symbol_table::SymbolTable;
@@ -135,31 +135,84 @@ fn package_caches_of(elm_home: &Path, compilers: &[&str]) -> Vec<PathBuf> {
     caches
 }
 
+/// The caches of packages that there are in ELM_HOME, of any compiler: the
+/// newest first, and for a project that lamdera does not build the one of
+/// elm 0.19.1 before them.
+fn package_caches_in(elm_home: &Path, lamdera: bool) -> Vec<PathBuf> {
+    let versions = std::fs::read_dir(elm_home).into_iter().flatten().flatten();
+    let mut versions: Vec<String> = versions
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| name.starts_with(|c: char| c.is_ascii_digit()))
+        .collect();
+    versions.sort_by_key(|name| std::cmp::Reverse(version_parts(name)));
+    if !lamdera {
+        // Sorting keeps the order of the others
+        versions.sort_by_key(|name| name != "0.19.1");
+    }
+    versions
+        .iter()
+        .map(|version| elm_home.join(version).join("packages"))
+        .collect()
+}
+
+/// The numbers of a version, to tell the newer of two
+fn version_parts(version: &str) -> Vec<u32> {
+    version
+        .split('.')
+        .map(|part| part.parse().unwrap_or(0))
+        .collect()
+}
+
+/// The packages that elm.json names, each with the version, or the range of
+/// versions that a package names. An application lists direct and indirect
+/// ones, a package one list.
+fn listed_packages(elm_json: &serde_json::Value) -> Vec<(&str, &str)> {
+    ["dependencies", "test-dependencies"]
+        .iter()
+        .filter_map(|section| elm_json.get(section))
+        .flat_map(
+            |listed| match (listed.get("direct"), listed.get("indirect")) {
+                (None, None) => vec![listed],
+                (direct, indirect) => direct.into_iter().chain(indirect).collect(),
+            },
+        )
+        .filter_map(|group| group.as_object())
+        .flatten()
+        .map(|(name, version)| (name.as_str(), version.as_str().unwrap_or("")))
+        .collect()
+}
+
+/// Each path once, at its first place. A test-dependency can be a dependency as well.
+fn unique(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut seen = HashSet::new();
+    let first = |path: &PathBuf| seen.insert(path.clone());
+    paths.into_iter().filter(first).collect()
+}
+
+/// Where the first of `caches` that has the version of the package holds it
+fn exact_package_in(caches: &[PathBuf], name: &str, version: &str) -> Option<PathBuf> {
+    caches
+        .iter()
+        .map(|cache| cache.join(name).join(version))
+        .find(|package| !version.is_empty() && package.join("src").is_dir())
+}
+
 /// The directory of a package in the first of `caches` that holds it: the
 /// version that elm.json names, or for a range the newest version there is.
 fn package_in(caches: &[PathBuf], name: &str, version: &str) -> Option<PathBuf> {
     caches.iter().find_map(|cache| {
-        let package = name
-            .split('/')
-            .fold(cache.clone(), |dir, part| dir.join(part));
-        let exact = package.join(version);
-        if exact.join("src").is_dir() {
+        if let Some(exact) = exact_package_in(std::slice::from_ref(cache), name, version) {
             return Some(exact);
         }
+        let package = cache.join(name);
         let mut versions: Vec<PathBuf> = std::fs::read_dir(&package)
             .ok()?
             .filter_map(|e| e.ok().map(|e| e.path()))
             .filter(|p| p.join("src").is_dir())
             .collect();
-        versions.sort_by_key(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .map(|n| {
-                    n.split('.')
-                        .map(|part| part.parse::<u32>().unwrap_or(0))
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default()
+        versions.sort_by_key(|path| {
+            let name = path.file_name().and_then(|name| name.to_str());
+            name.map(version_parts).unwrap_or_default()
         });
         versions.pop()
     })
@@ -410,6 +463,22 @@ pub struct ElmModule {
     symbol_numbers: std::ops::Range<u64>,
 }
 
+impl ElmModule {
+    /// Whether it is one of the versions that Lamdera keeps of old types
+    fn is_evergreen(&self) -> bool {
+        self.path.to_string_lossy().contains("/Evergreen/")
+    }
+
+    /// Whether it is the module or imports it
+    fn names(&self, module: &str) -> bool {
+        self.module_name == module
+            || self
+                .imports
+                .iter()
+                .any(|import| import.module_name == module)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ImportInfo {
     pub module_name: String,
@@ -536,6 +605,17 @@ impl GlobalSymbol {
     }
 }
 
+/// What the modules of the packages expose
+#[derive(Default)]
+struct PackageIndex {
+    /// The symbols under their names alone and with their module in front
+    symbols: HashMap<String, Vec<GlobalSymbol>>,
+    /// The types that a constructor with its module in front, such as
+    /// `Http.BadUrl`, belongs to. A record alias is its own constructor.
+    constructors: HashMap<String, Vec<String>>,
+    modules: HashSet<String>,
+}
+
 /// The directory of the test modules, beside elm.json, where elm-test looks
 /// for them.
 pub const TEST_DIRECTORY: &str = "tests";
@@ -566,15 +646,18 @@ pub struct Workspace {
     sources: HashMap<String, Arc<str>>,
     /// Bounded LRU cache of syntax trees parsed on demand.
     tree_cache: Mutex<TreeCache>,
+    spelling: Mutex<resolve::Spelling>,
     pub is_lamdera_project: bool,
-    /// Symbols from external packages (indexed lazily on first lookup)
-    external_symbols: OnceLock<HashMap<String, Vec<GlobalSymbol>>>,
-    /// Cached parsed Elm package modules shared across field inference calls
-    pub(crate) package_cache: PackageCache,
+    /// What the packages declare (indexed lazily on first lookup)
+    packages: OnceLock<PackageIndex>,
+    /// What the field inference keeps of the modules between its calls
+    pub(crate) module_cache: ModuleCache,
     /// The source files as the index last read them
     file_stamps: HashMap<PathBuf, Option<FileStamp>>,
     /// elm.json as it was read, or `None` when there was none
     elm_json_text: Option<String>,
+    /// Where the packages are that this elm.json names, once all of them were found
+    package_dirs: OnceLock<Arc<Vec<PathBuf>>>,
     /// The source directories as elm.json lists them, to be spelled again
     /// when the disk may have changed
     listed_source_dirs: Vec<String>,
@@ -603,11 +686,13 @@ impl Workspace {
             parser: ElmParser::new(),
             sources: HashMap::new(),
             tree_cache: Mutex::new(TreeCache::default()),
+            spelling: Mutex::default(),
             is_lamdera_project: false,
-            external_symbols: OnceLock::new(),
-            package_cache: PackageCache::default(),
+            packages: OnceLock::new(),
+            module_cache: ModuleCache::default(),
             file_stamps: HashMap::new(),
             elm_json_text: None,
+            package_dirs: OnceLock::new(),
             listed_source_dirs: Vec::new(),
             unreadable: BTreeMap::new(),
             hidden: Vec::new(),
@@ -623,7 +708,7 @@ impl Workspace {
     /// Iterate over non-Evergreen modules with their URIs
     fn iter_non_evergreen_modules(&self) -> impl Iterator<Item = (&ElmModule, Url)> {
         self.modules.values().filter_map(|module| {
-            if module.path.to_string_lossy().contains("/Evergreen/") {
+            if module.is_evergreen() {
                 return None;
             }
             Url::from_file_path(&module.path)
@@ -650,6 +735,7 @@ impl Workspace {
     pub fn initialize(&mut self) -> anyhow::Result<()> {
         // Read elm.json to find source directories
         self.elm_json_text = self.read_elm_json()?;
+        self.package_dirs = OnceLock::new();
         if let Some(content) = self.elm_json_text.clone() {
             self.parse_elm_json(&content)?;
         } else {
@@ -722,9 +808,32 @@ impl Workspace {
         Ok(())
     }
 
-    /// The package caches to read the packages of the project from, see `package_caches_of`
-    fn package_caches(elm_json: &serde_json::Value) -> Vec<PathBuf> {
-        package_caches_of(&Self::get_elm_home(), &compilers_for(elm_json))
+    /// The directories of the packages that elm.json names, in its order. A
+    /// build after the server started can have brought them, so they are
+    /// looked for at each call until all of them are there.
+    fn package_dirs(&self) -> Arc<Vec<PathBuf>> {
+        if let Some(dirs) = self.package_dirs.get() {
+            return Arc::clone(dirs);
+        }
+        let json = self.elm_json();
+        let elm_home = Self::get_elm_home();
+        let listed = listed_packages(&json);
+        // An exact version is the same package in every cache. To ask the
+        // compiler which one is its own takes longer than all of the rest.
+        let caches = package_caches_in(&elm_home, depends_on_lamdera(&json));
+        let exact: Option<Vec<PathBuf>> = listed
+            .iter()
+            .map(|(name, version)| exact_package_in(&caches, name, version))
+            .collect();
+        let found = exact.map(|dirs| self.package_dirs.get_or_init(|| Arc::new(unique(dirs))));
+        if let Some(dirs) = found {
+            return Arc::clone(dirs);
+        }
+        let caches = package_caches_of(&elm_home, &compilers_for(&json));
+        let dirs = listed
+            .iter()
+            .filter_map(|(name, version)| package_in(&caches, name, version));
+        Arc::new(unique(dirs.collect()))
     }
 
     /// Get the Elm home directory (~/.elm or ELM_HOME)
@@ -741,35 +850,33 @@ impl Workspace {
     /// Symbols of the packages in the versions that elm.json names, indexed lazily
     /// on first lookup (for go-to-definition and external import resolution).
     pub fn external_symbols(&self) -> &HashMap<String, Vec<GlobalSymbol>> {
-        self.external_symbols
-            .get_or_init(|| self.load_external_packages())
+        &self.packages().symbols
     }
 
-    /// Index the symbols of the packages in the versions that elm.json names.
-    fn load_external_packages(&self) -> HashMap<String, Vec<GlobalSymbol>> {
-        let mut symbols: HashMap<String, Vec<GlobalSymbol>> = HashMap::new();
-        let json = self.elm_json();
-        let caches = Self::package_caches(&json);
-        let mut packages: Vec<PathBuf> = Vec::new();
-        for section in ["dependencies", "test-dependencies"] {
-            for group in ["direct", "indirect"] {
-                let listed = json[section][group].as_object();
-                for (name, version) in listed.into_iter().flatten() {
-                    let Some(version) = version.as_str() else {
-                        continue;
-                    };
-                    let sources = caches
-                        .iter()
-                        .map(|cache| cache.join(name).join(version).join("src"))
-                        .find(|path| path.exists());
-                    // A test-dependency can be a dependency as well
-                    packages.extend(sources.filter(|path| !packages.contains(path)));
-                }
-            }
-        }
-        let files: Vec<PathBuf> = packages
+    /// The types of a package's module that have a constructor of this name
+    pub(super) fn package_types_of(&self, module: &str, constructor: &str) -> &[String] {
+        self.packages()
+            .constructors
+            .get(&format!("{module}.{constructor}"))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// Whether the module is one of a package that the index has read
+    pub(super) fn is_package_module(&self, module: &str) -> bool {
+        self.packages().modules.contains(module)
+    }
+
+    fn packages(&self) -> &PackageIndex {
+        self.packages.get_or_init(|| self.load_external_packages())
+    }
+
+    /// Index what the packages expose in the versions that elm.json names.
+    fn load_external_packages(&self) -> PackageIndex {
+        let mut index = PackageIndex::default();
+        let files: Vec<PathBuf> = self
+            .package_dirs()
             .iter()
-            .flat_map(|package| WalkDir::new(package).into_iter().flatten())
+            .flat_map(|package| WalkDir::new(package.join("src")).into_iter().flatten())
             .map(|entry| entry.into_path())
             .filter(|path| path.extension().is_some_and(|ext| ext == "elm"))
             .collect();
@@ -778,26 +885,50 @@ impl Workspace {
         for (module_name, uri, file_symbols) in read.into_iter().flatten() {
             for symbol in file_symbols {
                 let global = GlobalSymbol::new(&symbol, &module_name, &uri);
+                let record = symbol.is_record_alias.then_some(&symbol.name);
+                let variants = symbol.variants.iter().map(|variant| &variant.name);
+                for constructor in variants.chain(record) {
+                    index
+                        .constructors
+                        .entry(format!("{module_name}.{constructor}"))
+                        .or_default()
+                        .push(symbol.name.clone());
+                }
                 for name in [format!("{}.{}", module_name, symbol.name), symbol.name] {
-                    symbols.entry(name).or_default().push(global.clone());
+                    index.symbols.entry(name).or_default().push(global.clone());
                 }
             }
+            index.modules.insert(module_name);
         }
-        symbols
+        index
     }
 
-    /// The module name, the URI and the symbols of a package's file, which
-    /// enter the index under their names alone and with the module in front
+    /// The module name, the URI and the symbols that a package's file exposes,
+    /// a type without its variants where it keeps them to itself
     fn read_external_file(&self, path: &Path) -> Option<(String, Url, Vec<ElmSymbol>)> {
         let content = std::fs::read_to_string(path).ok()?;
         let uri = Url::from_file_path(path).ok()?;
-        if let Some(scanned) = scan_elm_file(&content) {
-            return Some((scanned.module_name?, uri, scanned.symbols));
+        let (module_name, exposing, mut symbols) = match scan_elm_file(&content) {
+            Some(scanned) => (scanned.module_name?, scanned.exposing, scanned.symbols),
+            None => {
+                let tree = self.parser.parse(&content)?;
+                let module_name = Self::extract_module_name_from(&tree, &content)?;
+                let mut symbols = self.parser.extract_symbols(&tree, &content);
+                symbols.retain(|s| s.is_top_level);
+                let exposing = Self::extract_exposing_from(&tree, &content);
+                (module_name, exposing, symbols)
+            }
+        };
+        if let ExposingInfo::Explicit(listed) = exposing {
+            symbols.retain_mut(|symbol| {
+                let open = |entry: &String| entry.strip_suffix("(..)") == Some(&symbol.name);
+                if listed.iter().any(open) {
+                    return true;
+                }
+                symbol.variants.clear();
+                listed.contains(&symbol.name)
+            });
         }
-        let tree = self.parser.parse(&content)?;
-        let module_name = Self::extract_module_name_from(&tree, &content)?;
-        let mut symbols = self.parser.extract_symbols(&tree, &content);
-        symbols.retain(|s| s.is_top_level);
         Some((module_name, uri, symbols))
     }
 
@@ -1514,6 +1645,34 @@ impl Workspace {
         places
     }
 
+    /// The files of the project that declare a name of one of these kinds,
+    /// as `ElmParser::locate_declarations` finds them, in the order of their paths
+    pub fn files_declaring(
+        &self,
+        name: &str,
+        kinds: &[String],
+        container: Option<&str>,
+    ) -> Vec<String> {
+        let spelling: Vec<(String, &Arc<str>)> = self
+            .iter_non_evergreen_modules()
+            .filter_map(|(module, uri)| {
+                let source = self.sources.get(uri.as_str())?;
+                let path = module.path.to_string_lossy().into_owned();
+                contains_whole_word(source, name).then_some((path, source))
+            })
+            .collect();
+        let each = in_parallel(&spelling, |(path, source)| {
+            let tree = self.parser.parse(source)?;
+            let found = self
+                .parser
+                .locate_declarations(&tree, source, name, kinds, container);
+            (!found.is_empty()).then(|| path.clone())
+        });
+        let mut paths: Vec<String> = each.into_iter().flatten().collect();
+        paths.sort();
+        paths
+    }
+
     /// Count remaining mentions of `name` across all indexed Elm files,
     /// split into code identifiers (namesakes), comments, and string literals.
     pub fn leftovers(&self, name: &str) -> LeftoversReport {
@@ -1957,6 +2116,31 @@ mod tests {
         );
         assert_eq!(package_in(&caches, "author/pile", "2.0.0"), Some(both));
         assert_eq!(package_in(&caches, "author/heap", "1.1.0"), Some(only_elm));
+    }
+
+    #[test]
+    fn a_package_is_found_in_the_cache_of_any_compiler() {
+        let home = TempDir::new().unwrap();
+        let cache = |version: &str| home.path().join(version).join("packages");
+        for version in ["0.19.1", "0.19.10", "0.19.3"] {
+            put_package(&cache(version), "author/pile", "2.0.0");
+        }
+        put_package(&cache("elm-tooling"), "author/heap", "1.0.0");
+        let only_there = put_package(&cache("0.19.3"), "author/shelf", "1.0.0");
+
+        let of_elm = package_caches_in(home.path(), false);
+        assert_eq!(of_elm, ["0.19.1", "0.19.10", "0.19.3"].map(cache));
+        let of_lamdera = package_caches_in(home.path(), true);
+        assert_eq!(of_lamdera, ["0.19.10", "0.19.3", "0.19.1"].map(cache));
+        assert_eq!(
+            exact_package_in(&of_elm, "author/shelf", "1.0.0"),
+            Some(only_there)
+        );
+        for version in ["1.0.1", "1.0.0 <= v < 2.0.0", ""] {
+            assert_eq!(exact_package_in(&of_elm, "author/shelf", version), None);
+        }
+        assert_eq!(exact_package_in(&of_elm, "author/heap", "1.0.0"), None);
+        assert!(package_caches_in(&home.path().join("missing"), false).is_empty());
     }
 
     #[test]

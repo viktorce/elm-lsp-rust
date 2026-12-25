@@ -254,6 +254,9 @@ impl ElmParser {
                             }
                         }
                     }
+                    if want_field {
+                        collect_record_fields(child, source, name, type_name, &mut matches);
+                    }
                 }
                 "type_alias_declaration" => {
                     let Some(alias_id) = child_of_kind(child, "upper_case_identifier") else {
@@ -520,6 +523,33 @@ helper x =
         let first_count = parser.locate_declarations(&tree, source, "count", &kinds(&["field"]), Some("First"));
         assert_eq!(first_count.len(), 1);
         assert_eq!(first_count[0].container.as_deref(), Some("First"));
+
+        // A field of the record that a variant holds, at any depth, belongs to its type
+        let variants = "\
+type Msg
+    = Alpha { count : Int, inner : { deep : Int } }
+    | Beta { count : Int }
+";
+        let tree_of_variants = parser.parse(variants).unwrap();
+        let fields = |name: &str, container: Option<&str>| {
+            parser
+                .locate_declarations(
+                    &tree_of_variants,
+                    variants,
+                    name,
+                    &kinds(&["field"]),
+                    container,
+                )
+                .iter()
+                .map(|found| (found.line, found.character, found.container.clone()))
+                .collect::<Vec<_>>()
+        };
+        let msg_type = Some("Msg".to_string());
+        let both_counts = vec![(1, 14, msg_type.clone()), (2, 13, msg_type.clone())];
+        assert_eq!(fields("count", None), both_counts);
+        assert_eq!(fields("count", Some("Msg")), both_counts);
+        assert_eq!(fields("count", Some("Other")), vec![]);
+        assert_eq!(fields("deep", None), vec![(1, 37, msg_type)]);
 
         // Function and comment-ignored fake
         let helper = parser.locate_declarations(&tree, source, "helper", &kinds(&["function"]), None);
