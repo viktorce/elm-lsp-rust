@@ -143,23 +143,15 @@ impl ModuleCache {
         if project.len() > modules.len() {
             project.retain(|uri, (text, _)| current(uri, text));
         }
-        let all = || {
-            let of_packages = packages.values().map(|package| &package.facts);
-            project.values().map(|(_, facts)| facts).chain(of_packages)
-        };
-        let size: usize = all().map(|facts| facts.size()).sum();
+        let of_packages = packages.values().map(|package| &package.facts);
+        let all = project.values().map(|(_, facts)| facts).chain(of_packages);
+        let size: usize = all.map(|facts| facts.size()).sum();
         if size <= MODULE_CACHE_MAX_BYTES {
             return;
         }
-        // The syntax trees go first: they are the most of it, and the rest is
-        // what every call asks for
-        let trees: usize = all().map(|facts| facts.size_of_trees()).sum();
-        all().for_each(|facts| facts.forget_trees());
-        if size - trees > MODULE_CACHE_MAX_BYTES {
-            project.clear();
-            for package in packages.values_mut() {
-                package.facts = Arc::default();
-            }
+        project.clear();
+        for package in packages.values_mut() {
+            package.facts = Arc::default();
         }
     }
 }
@@ -776,11 +768,10 @@ impl<'a> DeclCtx<'a> {
 
 /// Temporary syntax tree for either a pre-parsed full file, a single declaration
 /// slice, or a declaration slice reparsed after a synthetic module header.
-#[derive(Clone)]
 pub(crate) enum DeclTree {
     Shared(Arc<Tree>),
-    Owned(Arc<Tree>),
-    Prefixed(Arc<Tree>, Arc<str>),
+    Owned(Tree),
+    Prefixed(Tree, String),
 }
 
 impl DeclTree {
@@ -805,7 +796,7 @@ impl DeclTree {
                 prefix_lines: 0,
             },
             DeclTree::Prefixed(_, prefixed) => DeclCtx {
-                source: prefixed,
+                source: prefixed.as_str(),
                 byte_offset: span.start_byte,
                 line_offset: span.start_line,
                 col_offset: span.start_col,
@@ -907,13 +898,12 @@ pub(crate) fn parse_decl_span(
     expected_kinds: &[&str],
 ) -> Option<(DeclTree, bool)> {
     let slice = full_source.get(span.start_byte..span.end_byte)?;
-    let tree = Arc::new(ElmParser::new().parse(slice)?);
+    let tree = ElmParser::new().parse(slice)?;
     if is_clean_slice_root(tree.root_node(), false, expected_kinds) {
         return Some((DeclTree::Owned(tree), true));
     }
-    let prefixed: Arc<str> = format!("{SLICE_PREFIX}{slice}").into();
+    let prefixed = format!("{SLICE_PREFIX}{slice}");
     if let Some(ptree) = ElmParser::new().parse(&prefixed) {
-        let ptree = Arc::new(ptree);
         if is_clean_slice_root(ptree.root_node(), true, expected_kinds) {
             return Some((DeclTree::Prefixed(ptree, prefixed), true));
         }
@@ -1066,13 +1056,7 @@ struct ModuleFacts {
     words: OnceLock<Words>,
     /// How many times the text has been read for a name
     reads: AtomicU32,
-    /// The syntax trees of declarations that were read by themselves, by
-    /// where they start. Most are annotations and types, of a line or a few.
-    declarations: Mutex<HashMap<usize, DeclTree>>,
 }
-
-/// About how many bytes of syntax tree a byte of text makes
-const TREE_BYTES_PER_BYTE: usize = 40;
 
 impl ModuleFacts {
     fn header(&self, source: &str) -> Option<&(Name, ModuleHeader)> {
@@ -1094,32 +1078,7 @@ impl ModuleFacts {
         let words = self.words.get().map_or(0, |words| {
             std::mem::size_of_val(&words.all[..]) + std::mem::size_of_val(&words.by_word[..])
         });
-        std::mem::size_of::<Self>() + body + words + self.size_of_trees()
-    }
-
-    fn size_of_trees(&self) -> usize {
-        self.declarations.lock().map_or(0, |trees| {
-            trees
-                .values()
-                .map(|tree| 256 + TREE_BYTES_PER_BYTE * tree.root_node().end_byte())
-                .sum()
-        })
-    }
-
-    fn tree_at(&self, start: usize) -> Option<DeclTree> {
-        self.declarations.lock().ok()?.get(&start).cloned()
-    }
-
-    fn keep_tree(&self, start: usize, tree: &DeclTree) {
-        if let Ok(mut trees) = self.declarations.lock() {
-            trees.insert(start, tree.clone());
-        }
-    }
-
-    fn forget_trees(&self) {
-        if let Ok(mut trees) = self.declarations.lock() {
-            *trees = HashMap::default();
-        }
+        std::mem::size_of::<Self>() + body + words
     }
 }
 
@@ -2529,9 +2488,6 @@ impl<'t> Inference<'t> {
                 return Some(DeclTree::Shared(Arc::clone(tree)));
             }
         }
-        if let Some(tree) = self.modules[m].facts().tree_at(span.start_byte) {
-            return Some(tree);
-        }
         if self.active_trees.contains_key(&m) {
             // Its declaration is not clean in the whole text
         } else if let (Some(tc), Some(uri), Some(arc)) = (
@@ -2556,9 +2512,8 @@ impl<'t> Inference<'t> {
         let parsed = parse_decl_span(full, span, expected_kinds);
         let is_clean = parsed.as_ref().is_some_and(|(_, clean)| *clean);
         let tree = parsed.map(|(tree, _)| tree);
-        match &tree {
-            Some(tree) if is_clean => self.modules[m].facts().keep_tree(span.start_byte, tree),
-            _ => self.record_failed_decl(m, span),
+        if !is_clean {
+            self.record_failed_decl(m, span);
         }
         tree
     }
@@ -3035,12 +2990,10 @@ impl<'t> Inference<'t> {
             if !to_check.is_empty() {
                 progress = true;
                 to_check.sort_by(|a, b| self.modules[*a].name.cmp(&self.modules[*b].name));
-                for chunk in to_check.chunks(PARSE_CHUNK_SIZE) {
-                    self.preparse_chunk(chunk);
-                    for &m in chunk {
-                        self.check_all_module_values(m);
-                    }
-                    self.active_trees.clear();
+                // One module at a time, and of it only what is checked: the trees
+                // of all these modules take more room than all else of a call
+                for m in to_check {
+                    self.check_all_module_values(m);
                 }
             }
 
@@ -7530,6 +7483,56 @@ show account =
             "module step",
         );
         assert_growth(growth, (12, 42), 6);
+    }
+
+    #[test]
+    fn no_tree_is_kept_of_the_modules_that_two_records_of_one_shape_reach() {
+        // They once took more room than all else of the call
+        let bridge = "module Bridge exposing (both)
+
+import Alpha exposing (Alpha)
+import Beta exposing (Beta)
+
+
+both : Alpha -> Beta -> Int
+both x y =
+    x.id + y.id
+";
+        let alias = |name: &str| {
+            format!("module {name} exposing ({name})\n\n\ntype alias {name} =\n    {{ title : String, id : Int }}\n")
+        };
+        let project = Project::new(&[
+            ("Alpha.elm", &alias("Alpha")),
+            ("Beta.elm", &alias("Beta")),
+            ("Bridge.elm", bridge),
+        ]);
+        let texts: Vec<Arc<str>> = project
+            .files
+            .iter()
+            .map(|(_, source, _)| Arc::from(source.as_str()))
+            .collect();
+        let mut modules = project.modules();
+        for (module, text) in modules.iter_mut().zip(&texts) {
+            module.source_arc = Some(text);
+        }
+        let (cache, trees) = (ModuleCache::default(), Mutex::new(TreeCache::default()));
+        let (uri, at) = project.at("Alpha.elm", "title");
+        let kept_after_a_rename = || {
+            let plan = rename_field(
+                &modules,
+                &[project.package_dir.clone()],
+                Some(&cache),
+                Some(&trees),
+                &uri,
+                at,
+                "heading",
+            );
+            assert!(plan.is_some_and(|plan| plan.is_ok()));
+            let kept = trees.lock().unwrap().uris();
+            kept.contains(&"file:///project/src/Bridge.elm".to_string())
+        };
+        assert!(!kept_after_a_rename());
+        assert!(!kept_after_a_rename());
     }
 
     #[test]

@@ -113,6 +113,13 @@ impl TreeCache {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn uris(&self) -> Vec<String> {
+        let mut uris: Vec<String> = self.map.keys().cloned().collect();
+        uris.sort();
+        uris
+    }
+
     pub(crate) fn remove(&mut self, uri: &str) {
         if let Some(old) = self.map.remove(uri) {
             self.total_source_bytes = self.total_source_bytes.saturating_sub(old.source_bytes);
