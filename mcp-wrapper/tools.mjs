@@ -653,7 +653,8 @@ export const tools = [
       "`import Target`. A module that calls it bare or lists it in an import, as in `import Utils exposing (greet)`, takes it by name " +
       "from the new module instead. The old module imports it only where it still calls it. In the new module the function names what " +
       "it uses through that module's imports, and the new module imports each other module it needs under the module's whole name. " +
-      "Other imports stay as they are, also one that the move leaves unused. The move is refused, and no file changes, where it would " +
+      "Other imports stay as they are, also one that the move leaves unused. Where the old module declares nothing any more, the answer " +
+      "says so and names the files that import it. The move is refused, and no file changes, where it would " +
       "close an import cycle, where the function uses a name that the new module cannot reach, such as one its old module does not " +
       "expose or an operator that no import of the new module gives, where a name of the function and one of the new module would " +
       "clash, and where it updates a record that the new module can name only with a qualifier. " +

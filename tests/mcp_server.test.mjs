@@ -736,6 +736,26 @@ test("a moved function names what packages expose, below aliases that modules sh
   assert.deepEqual(await callTool(client, "elm_diagnostics", { file_path: at("Main.elm") }), { text: "No errors or warnings", isError: false });
 });
 
+test("a move that leaves its module empty says how to finish it", async (t) => {
+  const { project, at, text } = moveProject(t, {
+    "Single.elm": ["module Single exposing (single)", "", "import Html", "", "", "{-| One. -}", "single : Int", "single =", "    1"],
+    "Target.elm": ["module Target exposing (..)", "", "import Single", "", "", "twice : Int", "twice =", "    Single.single * 2"],
+    "Caller.elm": ["module Caller exposing (sum)", "", "import Single exposing (single)", "import Target", "", "", "sum : Int", "sum =", "    single + Target.twice"],
+  });
+  const client = await connect(t, { cwd: project });
+  const moved = await callTool(client, "elm_move_function", { file_path: at("Single.elm"), name: "single", target_module: at("Target.elm") });
+  assert.equal(moved.isError, false, moved.text);
+  const importers = ["Caller.elm", "Main.elm", "Target.elm"];
+  const files = importers.map((name) => join("src", name)).join(", ");
+  const told = `- Single declares nothing any more, which Elm does not accept. Delete ${join("src", "Single.elm")} and take \`import Single\` out of ${files}, or add a declaration to it`;
+  assert.ok(moved.text.split("\n").includes(told), moved.text);
+  assert.doesNotMatch(moved.text, /exposing list, where it is the only name/);
+  // Done as told, the project compiles
+  rmSync(at("Single.elm"));
+  for (const name of importers) writeFileSync(at(name), text(name).replace(/^import Single.*\n/m, ""));
+  assert.deepEqual(await callTool(client, "elm_diagnostics", { file_path: at("Main.elm") }), { text: "No errors or warnings", isError: false });
+});
+
 test("every call of a moved function names its new module", async (t) => {
   const price = ["module Price exposing (Price, format)", "", "", "type alias Price =", "    Int", "", "", "format : Int -> String", "format cents =", '    String.fromInt cents ++ " cents"'];
   const shout = ["", "", "shout : String -> String", "shout words =", "    String.toUpper words"];
@@ -2252,12 +2272,12 @@ test("a function moves between modules whatever their exposing lists look like",
   top("Note.elm", ["module Note exposing (keep, only {- ) -}) -- ("]);
   assert.deepEqual(await callTool(client, "elm_diagnostics", { file_path: at("Main.elm") }), { text: "No errors or warnings", isError: false });
 
-  // A list cannot be empty, so the only name in one stays, and the answer says so
+  // A list cannot be empty, so the only name in one stays. The module declares nothing any more, which the answer says
   const only = await move("One.elm", "single");
   assert.deepEqual(only.text.split("\n").slice(3, -1), [
-    '- Left "single" in source module\'s exposing list, where it is the only name. A list cannot be empty, so change it yourself',
     lists[1],
     "- Updated imports in 0 other file(s).",
+    `- One declares nothing any more, which Elm does not accept. Delete ${join("src", "One.elm")}, which no file imports, or add a declaration to it`,
   ]);
   assert.equal(text("One.elm"), "module One exposing (single)\n");
 

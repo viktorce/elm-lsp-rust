@@ -7,7 +7,7 @@
  * the function from the source module.
  */
 
-import { join } from "path";
+import { join, relative } from "path";
 import { existsSync, readdirSync, statSync } from "fs";
 import { ToolError } from "./errors.mjs";
 import { indexOfColumn, projectDirectories, readForEdit, toFileUri, withEdits, writeEdited } from "./workspace.mjs";
@@ -488,12 +488,13 @@ async function planOf(client, absPath, functionName, absTargetModule) {
     throw new ToolError(`Cannot move function: moving "${functionName}" is not possible: ${answer.refusal}. No file was changed`);
   }
   if (answer.error) throw new ToolError(`Cannot move function: ${answer.error}`);
-  const { edits, targetImports, calledAtHome, users } = answer.plan;
+  const { edits, targetImports, calledAtHome, users, importersOfEmptied } = answer.plan;
   const editsOf = new Map(Object.entries(edits).map(([path, fileEdits]) => [fileAt(path), fileEdits]));
   const editsAt = (path) => editsOf.get(fileAt(path)) ?? [];
   return {
     targetImports,
     calledAtHome,
+    importersOfEmptied,
     editsAt,
     userAt: (path) => {
       const file = fileAt(path);
@@ -591,14 +592,22 @@ export async function moveFunction({ client, workspaceRoot, absPath, absTargetMo
 
   // A list that needed no change gets no line, such as one that exposes everything or one that never held the function
   const left = `- Left "${functionName}" in source module's exposing list, where it is the only name. A list cannot be empty, so change it yourself`;
+  const shown = (path) => relative(workspaceRoot, path);
+  // A module without a declaration is an error, whatever its list says
+  const importers = plan.importersOfEmptied?.map(shown).join(", ");
+  const emptied =
+    plan.importersOfEmptied &&
+    `- ${sourceModuleName} declares nothing any more, which Elm does not accept. Delete ${shown(absPath)}` +
+      `${importers ? ` and take \`import ${sourceModuleName}\` out of ${importers}` : ", which no file imports"}, or add a declaration to it`;
   return [
     `Successfully moved "${functionName}" from ${sourceModuleName} to ${targetModuleName}.`,
     "- Removed function from source file",
     "- Added function to target file",
-    exposedAt !== -1 && (stays ? left : "- Updated source module's exposing list"),
+    exposedAt !== -1 && !(stays && emptied) && (stays ? left : "- Updated source module's exposing list"),
     exposed && "- Updated target module's exposing list",
     plan.targetImports.length > 0 && `- Imported ${plan.targetImports.join(", ")} in target module`,
     `- Updated imports in ${filesUpdated} other file(s).`,
+    emptied,
     "All bare/qualified calls, exposing lists, and imports updated across the project. Skip git diff/grep; run the compiler once and stop if it passes.",
   ]
     .filter(Boolean)

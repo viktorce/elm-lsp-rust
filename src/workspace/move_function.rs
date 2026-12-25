@@ -106,6 +106,9 @@ pub struct MovePlan {
     pub called_at_home: bool,
     /// Every other module that names the function, by its path
     pub users: Vec<MoveUser>,
+    /// Where the function is all that its old module declares, the files that
+    /// import that module. Elm takes a module without a declaration for an error.
+    pub importers_of_emptied: Option<Vec<String>>,
 }
 
 /// A module other than the two of the move that names the function.
@@ -144,6 +147,18 @@ impl Workspace {
     pub(super) fn place(&self, path: &Path, range: &Range) -> String {
         let shown = path.strip_prefix(&self.root_path).unwrap_or(path);
         format!("{}:{}", shown.display(), range.start.line + 1)
+    }
+
+    /// The files whose module imports this one, in the order of their paths
+    fn importers_of(&self, module: &str) -> Vec<String> {
+        let mut paths: Vec<String> = self
+            .modules
+            .values()
+            .filter(|importer| importer.imports.iter().any(|i| i.module_name == module))
+            .map(|importer| importer.path.to_string_lossy().into_owned())
+            .collect();
+        paths.sort();
+        paths
     }
 
     /// The plan of moving the top-level function `function_name` from the
@@ -204,6 +219,17 @@ impl Workspace {
         };
 
         let mut plan = MovePlan::default();
+        let mut cursor = root.walk();
+        let declares_nothing_else = root.children(&mut cursor).all(|node| {
+            parts.contains(&node)
+                || matches!(
+                    node.kind(),
+                    "module_declaration" | "import_clause" | "line_comment" | "block_comment"
+                )
+        });
+        if declares_nothing_else {
+            plan.importers_of_emptied = Some(self.importers_of(source_name));
+        }
         let mut new_edges: Vec<(String, String)> = Vec::new();
         let mut target_imports: BTreeSet<String> = BTreeSet::new();
         let path_of = |view: &ModuleView| view.module.path.to_string_lossy().into_owned();
@@ -756,7 +782,7 @@ fn qualifier_in(
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_support::{edited, project};
+    use super::super::test_support::{edited, project, uri_of};
     use super::*;
     use std::collections::HashMap;
     use tempfile::TempDir;
@@ -1102,6 +1128,39 @@ mod tests {
                     "succeed Tuple.pair |= succeed 1 |= succeed 2",
                     "Parse.succeed Tuple.pair |= Parse.succeed 1 |= Parse.succeed 2"
                 )
+        );
+    }
+
+    #[test]
+    fn a_module_that_the_function_leaves_empty_is_told_with_its_importers() {
+        let page = "module Page exposing (..)\n\nimport One\n\n\npage =\n    One.single\n";
+        let idle = "module Idle exposing (..)\n\nimport One\n\n\nidle =\n    1\n";
+        let to = "module To exposing (..)\n\n\nto =\n    1\n";
+        let one =
+            "module One exposing (single)\n\n-- All of it\n\n\nsingle : Int\nsingle =\n    1\n";
+        let importers = |one: &str| {
+            let files = [
+                ("One.elm", one),
+                ("Page.elm", page),
+                ("Idle.elm", idle),
+                ("To.elm", to),
+            ];
+            let (dir, workspace) = project(&files);
+            let path = |name: &str| uri_of(&dir, name).to_file_path().unwrap();
+            let plan = workspace.plan_move(&path("One.elm"), "single", &path("To.elm"));
+            plan.unwrap().unwrap().importers_of_emptied.map(|paths| {
+                let name = |path: &String| path.rsplit('/').next().unwrap().to_string();
+                paths.iter().map(name).collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(
+            importers(one),
+            Some(vec!["Idle.elm".into(), "Page.elm".into()])
+        );
+        assert_eq!(importers(&format!("{one}\n\nhelper =\n    2\n")), None);
+        assert_eq!(
+            importers(&format!("{one}\n\ntype Kind\n    = Kind\n")),
+            None
         );
     }
 }
