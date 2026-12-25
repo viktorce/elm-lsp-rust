@@ -32,6 +32,10 @@ The suites need `elm` 0.19.1 and `elm-format` on `PATH`, and Node.js 20.4 or new
 ## Key Files
 
 - `src/workspace/` - Core logic: indexing, references, rename, remove variant
+- `src/workspace/references.rs` - The uses of each name, by name and by file
+- `src/packages.rs` - The modules of the dependencies, read when a question needs one
+- `src/syntax.rs` - The one walk over a syntax tree that the index is built from
+- `src/parallel.rs` - Work on many files on several threads
 - `src/server.rs` - LSP protocol handlers
 - `src/type_checker.rs` - Type inference for field rename
 - `mcp-wrapper/tools.mjs` - Tool definitions, shared by the MCP server and the CLI

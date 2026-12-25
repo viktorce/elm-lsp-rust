@@ -7,7 +7,10 @@ use std::collections::HashMap;
 use std::path::Path;
 use tower_lsp::lsp_types::*;
 
-use super::{RemoveVariantResult, UsageType, VariantUsage, Workspace};
+use super::field_operations::trimmed_line;
+use super::{RemoveVariantResult, SymbolReference, UsageType, VariantUsage, Workspace};
+use crate::parallel;
+use crate::parser::parse_elm;
 
 impl Workspace {
     /// What the module in the file at `path` declares already as a
@@ -275,26 +278,15 @@ impl Workspace {
 
     /// Find the enclosing function for a given position in a file
     fn find_enclosing_function(&self, uri: &Url, position: Position) -> Option<(String, String)> {
-        // Find the module for this URI
-        let path = uri.to_file_path().ok()?;
-
-        for (module_name, module) in &self.modules {
-            if module.path == path {
-                // Find the function that contains this position
-                for symbol in &module.symbols {
-                    if symbol.kind == SymbolKind::FUNCTION {
-                        // Check if position is within this function's range
-                        if position.line >= symbol.range.start.line
-                            && position.line <= symbol.range.end.line
-                        {
-                            return Some((symbol.name.clone(), module_name.clone()));
-                        }
-                    }
-                }
-                break;
-            }
-        }
-        None
+        let module = self.get_module_at_uri(uri)?;
+        module
+            .symbols
+            .iter()
+            .filter(|symbol| symbol.kind == SymbolKind::FUNCTION)
+            .find(|symbol| {
+                (symbol.range.start.line..=symbol.range.end.line).contains(&position.line)
+            })
+            .map(|symbol| (symbol.name.clone(), module.module_name.clone()))
     }
 
     /// The uses of the variant `variant_name` of the custom type `type_name`
@@ -309,58 +301,55 @@ impl Workspace {
         variant_name: &str,
         type_name: &str,
     ) -> Vec<VariantUsage> {
-        let refs = match self.declared_module_name(source_uri) {
+        self.variant_usages_by_file(source_uri, variant_name, type_name, |usages, _, _| usages)
+    }
+
+    /// What `gather` makes of the uses of a variant in each file, given with
+    /// the tree and the text of the file. The files come in the order of their
+    /// URIs, the same at every call: `add_variant` is given a branch for each
+    /// case that `prepare_add_variant` listed, told apart by their places
+    /// alone. A tree goes once its file is done with.
+    fn variant_usages_by_file<R: Send>(
+        &self,
+        source_uri: &Url,
+        variant_name: &str,
+        type_name: &str,
+        gather: impl Fn(Vec<VariantUsage>, &tree_sitter::Tree, &str) -> Vec<R> + Sync,
+    ) -> Vec<R> {
+        let mut refs = match self.declared_module_name(source_uri) {
             Some(module) => {
                 self.find_module_aware_references(variant_name, module, source_uri, Some(type_name))
             }
             None => self.find_references(variant_name, None),
         };
-        let mut refs_by_file: HashMap<Url, Vec<Position>> = HashMap::new();
-        for r in refs {
-            if r.is_definition || r.uri.path().contains("/Evergreen/") {
-                continue;
-            }
-            refs_by_file.entry(r.uri).or_default().push(r.range.start);
-        }
+        refs.retain(|r| !r.is_definition && !r.uri.path().contains("/Evergreen/"));
+        let files: Vec<&[SymbolReference]> = refs.chunk_by(|a, b| a.uri == b.uri).collect();
 
-        let mut usages = Vec::new();
-        for (uri, positions) in refs_by_file {
-            let Some(content) = self.read_file_content(&uri) else {
-                continue;
+        parallel::map(&files, |refs| {
+            let uri = &refs[0].uri;
+            let Some((tree, content)) = self.type_checker.read_tree(uri.as_str()) else {
+                return Vec::new();
             };
-            let Some(tree) = self.parser.parse(&content) else {
-                continue;
-            };
-            let module_name = self.get_module_name_from_uri(&uri);
-            for position in positions {
-                let context = content
-                    .lines()
-                    .nth(position.line as usize)
-                    .map(|line| line.trim().to_string())
-                    .unwrap_or_default();
-                // The declaration of the variant is classified as one, and skipped
-                if let Some(usage) = self.create_variant_usage(
-                    &tree,
-                    &content,
-                    position,
-                    &uri,
-                    &module_name,
-                    &context,
-                ) {
-                    usages.push(usage);
-                }
-            }
-        }
-        usages
+            let lines: Vec<&str> = content.lines().collect();
+            let module_name = self.get_module_name_from_uri(uri);
+            // The declaration of the variant is classified as one, and skipped
+            let usages = refs
+                .iter()
+                .filter_map(|r| {
+                    let position = r.range.start;
+                    let context = trimmed_line(&lines, position.line);
+                    self.create_variant_usage(&tree, &lines, position, uri, &module_name, &context)
+                })
+                .collect();
+            gather(usages, &tree, content)
+        })
+        .into_iter()
+        .flatten()
+        .collect()
     }
 
     /// Classify a variant usage using a pre-parsed tree (for performance)
-    fn classify_usage_with_tree(
-        &self,
-        tree: &tree_sitter::Tree,
-        _content: &str,
-        position: Position,
-    ) -> UsageType {
+    fn classify_usage_with_tree(&self, tree: &tree_sitter::Tree, position: Position) -> UsageType {
         let point = tree_sitter::Point {
             row: position.line as usize,
             column: position.character as usize,
@@ -412,7 +401,7 @@ impl Workspace {
     fn get_pattern_branch_range_with_tree(
         &self,
         tree: &tree_sitter::Tree,
-        content: &str,
+        lines: &[&str],
         position: Position,
     ) -> Option<Range> {
         let point = tree_sitter::Point {
@@ -428,7 +417,6 @@ impl Workspace {
                 let start = n.start_position();
                 let end = n.end_position();
 
-                let lines: Vec<&str> = content.lines().collect();
                 let end_line = end.row;
                 let end_char = if end_line + 1 < lines.len() {
                     0
@@ -459,7 +447,6 @@ impl Workspace {
     fn get_constructor_usage_range_with_tree(
         &self,
         tree: &tree_sitter::Tree,
-        _content: &str,
         position: Position,
     ) -> Option<Range> {
         let point = tree_sitter::Point {
@@ -525,13 +512,13 @@ impl Workspace {
     fn create_variant_usage(
         &self,
         tree: &tree_sitter::Tree,
-        content: &str,
+        lines: &[&str],
         position: Position,
         uri: &Url,
         module_name: &str,
         context: &str,
     ) -> Option<VariantUsage> {
-        let usage_type = self.classify_usage_with_tree(tree, content, position);
+        let usage_type = self.classify_usage_with_tree(tree, position);
 
         // Skip type signatures, definitions, and string literals
         if matches!(
@@ -542,13 +529,13 @@ impl Workspace {
         }
 
         let pattern_branch_range = if usage_type == UsageType::PatternMatch {
-            self.get_pattern_branch_range_with_tree(tree, content, position)
+            self.get_pattern_branch_range_with_tree(tree, lines, position)
         } else {
             None
         };
 
         let constructor_usage_range = if usage_type == UsageType::Constructor {
-            self.get_constructor_usage_range_with_tree(tree, content, position)
+            self.get_constructor_usage_range_with_tree(tree, position)
         } else {
             None
         };
@@ -590,9 +577,7 @@ impl Workspace {
     ) -> Vec<Range> {
         let mut useless_wildcards = Vec::new();
 
-        let mut parser = tree_sitter::Parser::new();
-        parser.set_language(&tree_sitter_elm::LANGUAGE.into()).ok();
-        let tree = match parser.parse(content, None) {
+        let tree = match parse_elm(content) {
             Some(t) => t,
             None => return useless_wildcards,
         };
@@ -801,33 +786,28 @@ impl Workspace {
 
         // Find all case expressions that match on this type by looking for pattern matches
         // on any of the existing variants
-        let mut case_expressions = Vec::new();
-
         // Use the first variant to find all case expressions on this type
-        if let Some(first_variant) = existing_variants.first() {
-            let usages = self.get_variant_usages(uri, first_variant, type_name);
-
-            for usage in usages {
-                if usage.usage_type == UsageType::PatternMatch {
-                    // Found a pattern match - find the parent case expression
-                    if let Some(case_info) = self.get_case_expression_info(&usage) {
-                        // Check if we already have this case expression
-                        let already_have =
-                            case_expressions
+        let case_expressions = existing_variants
+            .first()
+            .map(|first_variant| {
+                self.variant_usages_by_file(uri, first_variant, type_name, |usages, tree, text| {
+                    let mut cases: Vec<super::CaseExpressionInfo> = Vec::new();
+                    // A pattern match is in a case expression, which can match on it twice
+                    for usage in usages
+                        .iter()
+                        .filter(|usage| usage.usage_type == UsageType::PatternMatch)
+                    {
+                        let case = self.get_case_expression_info(usage, tree, text);
+                        cases.extend(case.filter(|case| {
+                            !cases
                                 .iter()
-                                .any(|c: &super::CaseExpressionInfo| {
-                                    c.uri == case_info.uri
-                                        && c.line == case_info.line
-                                        && c.character == case_info.character
-                                });
-
-                        if !already_have {
-                            case_expressions.push(case_info);
-                        }
+                                .any(|c| (c.line, c.character) == (case.line, case.character))
+                        }));
                     }
-                }
-            }
-        }
+                    cases
+                })
+            })
+            .unwrap_or_default();
 
         let cases_needing_branch = case_expressions.iter().filter(|c| !c.has_wildcard).count();
 
@@ -848,11 +828,12 @@ impl Workspace {
     }
 
     /// Get information about a case expression from a pattern match usage
-    fn get_case_expression_info(&self, usage: &VariantUsage) -> Option<super::CaseExpressionInfo> {
-        let uri = Url::parse(&usage.uri).ok()?;
-        let content = self.read_file_content(&uri)?;
-        let tree = self.parser.parse(&content)?;
-
+    fn get_case_expression_info(
+        &self,
+        usage: &VariantUsage,
+        tree: &tree_sitter::Tree,
+        content: &str,
+    ) -> Option<super::CaseExpressionInfo> {
         let point = tree_sitter::Point {
             row: usage.line as usize,
             column: usage.character as usize,
@@ -884,7 +865,7 @@ impl Workspace {
             .map_or(String::new(), |(module, _)| format!("{}.", module));
 
         // Check if case has a wildcard pattern
-        let has_wildcard = self.case_has_wildcard(&case_node, &content);
+        let has_wildcard = self.case_has_wildcard(&case_node, content);
 
         // Find the last branch to determine insertion point
         let mut last_branch = None;
@@ -1012,7 +993,7 @@ impl Workspace {
     /// name, as `Int (List String)` holds two
     fn argument_count(args: &str) -> usize {
         let source = format!("type T\n    = V {}\n", args);
-        let Some(tree) = crate::parser::parse_elm(&source) else {
+        let Some(tree) = parse_elm(&source) else {
             return 0;
         };
         let root = tree.root_node();
@@ -1302,6 +1283,43 @@ pub(super) fn writes_record(declaration: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{writes_record, Workspace};
+    use crate::workspace::tests::create_test_workspace;
+    use tower_lsp::lsp_types::Url;
+
+    #[test]
+    fn test_the_uses_of_a_variant_come_in_the_order_of_the_files() {
+        let (temp_dir, mut workspace) = create_test_workspace();
+        let uri_of = |module: &str| {
+            Url::from_file_path(temp_dir.path().join("src").join(format!("{module}.elm"))).unwrap()
+        };
+        workspace.open_file(
+            &uri_of("Types"),
+            "module Types exposing (..)\n\n\ntype Msg\n    = Go\n    | Stop\n",
+        );
+        // In no order that an index would keep by itself
+        for module in ["PageD", "PageA", "PageE", "PageC", "PageB", "PageF"] {
+            workspace.open_file(
+                &uri_of(module),
+                &format!(
+                    "module {module} exposing (..)\n\nimport Types exposing (Msg(..))\n\n\nrun msg =\n    case msg of\n        Go ->\n            1\n\n        Stop ->\n            2\n\n\ngo =\n    Go\n"
+                ),
+            );
+        }
+
+        let usages = workspace.get_variant_usages(&uri_of("Types"), "Go", "Msg");
+        let places: Vec<(&str, u32)> = usages
+            .iter()
+            .map(|usage| (usage.module_name.as_str(), usage.line))
+            .collect();
+        let mut sorted = places.clone();
+        sorted.sort_unstable();
+        assert_eq!(places, sorted);
+        assert_eq!(
+            places.len(),
+            12,
+            "a pattern and a value in each: {places:?}"
+        );
+    }
 
     #[test]
     fn test_only_an_alias_of_a_record_that_is_not_extensible_writes_one() {

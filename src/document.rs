@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use tower_lsp::lsp_types::*;
 
 #[derive(Debug, Clone)]
@@ -14,7 +15,7 @@ pub struct ElmSymbol {
     pub range: Range,
     pub definition_range: Option<Range>,
     pub type_annotation_range: Option<Range>,
-    pub signature: Option<String>,
+    pub signature: Option<Arc<str>>,
     pub documentation: Option<String>,
     pub references: Vec<Range>,
     pub variants: Vec<VariantInfo>,
@@ -63,18 +64,19 @@ impl ElmSymbol {
 #[derive(Debug, Clone)]
 pub struct Document {
     pub uri: Url,
-    pub text: String,
+    /// Shared with the index, as the symbols are
+    pub text: Arc<str>,
     pub version: i32,
-    pub symbols: Vec<ElmSymbol>,
+    pub symbols: Arc<Vec<ElmSymbol>>,
 }
 
 impl Document {
-    pub fn new(uri: Url, text: String, version: i32) -> Self {
+    pub fn new(uri: Url, text: Arc<str>, symbols: Arc<Vec<ElmSymbol>>, version: i32) -> Self {
         Self {
             uri,
             text,
             version,
-            symbols: Vec::new(),
+            symbols,
         }
     }
 

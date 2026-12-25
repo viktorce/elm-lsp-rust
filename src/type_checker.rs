@@ -4,14 +4,15 @@
 //! a given AST node refers to. Critical for accurate field renaming.
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
-use tower_lsp::lsp_types::Url;
 use tree_sitter::{Node, Tree};
 
 use crate::binder::{bind_tree, SymbolLinks};
 use crate::inference::{infer_file, InferenceResult, InferenceScope, TypeModules};
 use crate::module_header::{self, ExposingInfo};
+use crate::packages::Packages;
+use crate::parallel;
 use crate::parser::parse_elm;
 use crate::types::{Type, UnionType};
 use declared_records::DeclaredRecords;
@@ -77,8 +78,8 @@ impl TypeKind {
 /// time a question needs them, and kept from then on. Most tools ask about
 /// the file of the call alone, while keeping all of them for every file of a
 /// large project took seconds and gigabytes.
-struct IndexedFile {
-    source: String,
+pub struct IndexedFile {
+    source: Arc<str>,
     tree: OnceLock<Option<Tree>>,
     symbol_links: OnceLock<Option<SymbolLinks>>,
     type_modules: OnceLock<Option<TypeModules>>,
@@ -89,6 +90,12 @@ struct IndexedFile {
     /// The operators that the file declares with `infix`
     infixes: OnceLock<HashMap<String, InfixDeclaration>>,
 }
+
+/// The bytes of source whose syntax trees are kept from one tool call to the
+/// next. A tree takes some twenty times the memory of its source. A project of
+/// this size has all of its trees kept, and in a larger one a question about a
+/// name that most files write would leave gigabytes behind.
+const KEPT_TEXT: usize = 4 * 1024 * 1024;
 
 /// The names under which a file's text may declare a type or a variant: the
 /// word after each `type alias`, each `type`, and each `=` or `|`. A file
@@ -144,9 +151,9 @@ impl DeclarableNames {
 }
 
 impl IndexedFile {
-    fn new(source: &str) -> Self {
+    pub fn new(source: Arc<str>) -> Self {
         Self {
-            source: source.to_string(),
+            source,
             tree: OnceLock::new(),
             symbol_links: OnceLock::new(),
             type_modules: OnceLock::new(),
@@ -236,11 +243,9 @@ pub struct TypeChecker {
     /// variables, read the first time a question needs it, until a file
     /// changes
     aliases: Mutex<DeclaredAliases>,
-    /// The modules of the project's packages, by name, read the first time
-    /// a question needs one of their annotations
-    packages: HashMap<String, PackageModule>,
-    /// The name of the package module of each file
-    package_files: HashMap<String, String>,
+    /// The packages of the project, whose modules are read the first time a
+    /// question needs one of their annotations
+    packages: Arc<Packages>,
     /// The answers to the questions about the expressions of each file, the
     /// type of an expression and the type that its place asks of it, until a
     /// file changes. The uses of a field are in a few functions, whose
@@ -248,8 +253,16 @@ pub struct TypeChecker {
     answers: Mutex<HashMap<String, expression_types::Answers>>,
 }
 
-/// The module and the file of each type of a kind and a name
-type Declarers = HashMap<(TypeKind, String), Vec<(String, String)>>;
+/// The module and the file of each type of a kind and a name, in the order of
+/// the modules. A large project has a `Model` in most of its files.
+type Declarers = HashMap<(TypeKind, String), Arc<[(String, String)]>>;
+
+/// The file of `module` among `declarers`
+fn declarer<'d>(declarers: &'d [(String, String)], module: &str) -> Option<&'d str> {
+    let at = declarers.partition_point(|(declaring, _)| declaring.as_str() < module);
+    let (declaring, uri) = declarers.get(at)?;
+    (declaring == module).then_some(uri)
+}
 
 /// The files of each module, by its name
 type ModuleFiles = HashMap<String, Vec<String>>;
@@ -277,26 +290,6 @@ fn kept<T>(mutex: &mut Mutex<T>) -> &mut T {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// A module of one of the project's packages: its file, which is read only
-/// for the types of its values
-struct PackageModule {
-    uri: String,
-    path: PathBuf,
-    file: OnceLock<Option<IndexedFile>>,
-}
-
-impl PackageModule {
-    fn file(&self) -> Option<&IndexedFile> {
-        self.file
-            .get_or_init(|| {
-                std::fs::read_to_string(&self.path)
-                    .ok()
-                    .map(|source| IndexedFile::new(&source))
-            })
-            .as_ref()
-    }
-}
-
 impl TypeChecker {
     pub fn new() -> Self {
         Self {
@@ -305,48 +298,62 @@ impl TypeChecker {
             records: Mutex::new(None),
             modules: Mutex::new(None),
             aliases: Mutex::new(HashMap::new()),
-            packages: HashMap::new(),
-            package_files: HashMap::new(),
+            packages: Arc::default(),
             answers: Mutex::new(HashMap::new()),
         }
     }
 
-    /// Make the modules of the project's packages known, by the file of
-    /// each, so that the types of their values follow from their annotations
-    pub fn know_packages(&mut self, modules: &HashMap<String, PathBuf>) {
-        self.packages = modules
-            .iter()
-            .filter_map(|(module, path)| {
-                let uri = Url::from_file_path(path).ok()?.to_string();
-                let file = OnceLock::new();
-                Some((
-                    module.clone(),
-                    PackageModule {
-                        uri,
-                        path: path.clone(),
-                        file,
-                    },
-                ))
-            })
-            .collect();
-        self.package_files = self
-            .packages
-            .iter()
-            .map(|(module, package)| (package.uri.clone(), module.clone()))
-            .collect();
+    /// Make the modules of the project's packages known, so that the types of
+    /// their values follow from their annotations
+    pub fn know_packages(&mut self, packages: Arc<Packages>) {
+        self.packages = packages;
     }
 
     /// The file at `uri`: one of the project, or a module of a package
     fn file(&self, uri: &str) -> Option<&IndexedFile> {
-        self.files.get(uri).or_else(|| {
-            let module = self.package_files.get(uri)?;
-            self.packages.get(module)?.file()
-        })
+        self.files
+            .get(uri)
+            .or_else(|| self.packages.module_at(uri)?.file())
     }
 
     /// Index a file for type checking
     pub fn index_file(&mut self, uri: &str, source: &str) {
-        self.files.insert(uri.to_string(), IndexedFile::new(source));
+        self.index_text(uri, Arc::from(source), None);
+    }
+
+    /// Index a file for type checking, with its syntax tree where a question
+    /// is about to need it
+    pub fn index_text(&mut self, uri: &str, source: Arc<str>, tree: Option<Tree>) {
+        let mut file = IndexedFile::new(source);
+        if tree.is_some() {
+            file.tree = OnceLock::from(tree);
+        }
+        self.files.insert(uri.to_string(), file);
+        self.forget_declarers();
+    }
+
+    /// Let go of the syntax trees, and of what was worked out of them, once
+    /// they are of more text than `KEPT_TEXT`. For a time when no question is
+    /// being answered, as a node is told by its place in a tree.
+    pub fn release_trees(&mut self) {
+        let read = |file: &IndexedFile| file.tree.get().is_some();
+        let text: usize = self
+            .files
+            .values()
+            .filter(|file| read(file))
+            .map(|file| file.source.len())
+            .sum();
+        if text > KEPT_TEXT {
+            for file in self.files.values_mut().filter(|file| read(file)) {
+                *file = IndexedFile::new(Arc::clone(&file.source));
+            }
+            self.forget_declarers();
+        }
+    }
+
+    /// Forget every file of the project
+    pub fn forget_files(&mut self) {
+        self.files.clear();
         self.forget_declarers();
     }
 
@@ -360,19 +367,22 @@ impl TypeChecker {
         kept(&mut self.aliases).clear();
     }
 
-    /// The module and the file of each type called `name` of that kind
-    fn declarers(&self, kind: TypeKind, name: &str) -> Vec<(String, String)> {
+    /// The module and the file of each type called `name` of that kind, in
+    /// the order of the modules
+    fn declarers(&self, kind: TypeKind, name: &str) -> Arc<[(String, String)]> {
         let lookup = (kind, name.to_string());
         if let Some(found) = lock(&self.declared).get(&lookup) {
-            return found.clone();
+            return Arc::clone(found);
         }
-        let found: Vec<(String, String)> = self
-            .files
-            .iter()
-            .filter(|(_, file)| file.type_declaration(kind, name).is_some())
-            .map(|(uri, file)| (self.get_module_name(uri, &file.source), uri.clone()))
-            .collect();
-        lock(&self.declared).insert(lookup, found.clone());
+        let files: Vec<(&String, &IndexedFile)> = self.files.iter().collect();
+        let declaring = parallel::map(&files, |(uri, file)| {
+            file.type_declaration(kind, name)?;
+            Some((self.get_module_name(uri, &file.source), uri.to_string()))
+        });
+        let mut found: Vec<(String, String)> = declaring.into_iter().flatten().collect();
+        found.sort_unstable();
+        let found: Arc<[(String, String)]> = found.into();
+        lock(&self.declared).insert(lookup, Arc::clone(&found));
         found
     }
 
@@ -381,7 +391,7 @@ impl TypeChecker {
     fn file_of_module(&self, name: &str) -> Option<&str> {
         match self.module_files().get(name).map(Vec::as_slice) {
             Some([uri]) => self.files.get_key_value(uri).map(|(uri, _)| uri.as_str()),
-            None => self.packages.get(name).map(|package| package.uri.as_str()),
+            None => self.packages.module(name).map(|package| package.uri()),
             _ => None,
         }
     }
@@ -410,20 +420,14 @@ impl TypeChecker {
     /// declares such a type.
     fn declared_in(&self, module: &str, name: &str, kind: TypeKind) -> Option<(&str, Node<'_>)> {
         let declarers = self.declarers(kind, name);
-        let uri = match declarers.as_slice() {
-            [(_, only)] if module.is_empty() => Some(only),
-            _ => declarers
-                .iter()
-                .find(|(declaring, _)| declaring == module)
-                .map(|(_, uri)| uri),
+        let uri = match &*declarers {
+            [(_, only)] if module.is_empty() => Some(only.as_str()),
+            _ => declarer(&declarers, module),
         };
         let Some(uri) = uri else {
             // A module of a package, which no module of the project replaces
-            let package = self.packages.get(module)?;
-            return Some((
-                package.uri.as_str(),
-                package.file()?.type_declaration(kind, name)?,
-            ));
+            let package = self.packages.module(module)?;
+            return Some((package.uri(), package.file()?.type_declaration(kind, name)?));
         };
         let (uri, file) = self.files.get_key_value(uri)?;
         Some((uri.as_str(), file.type_declaration(kind, name)?))
@@ -975,12 +979,8 @@ impl TypeChecker {
         if !module.is_empty() {
             return Some(module.to_string());
         }
-        let declaring: Vec<String> = self
-            .declarers(kind, name)
-            .into_iter()
-            .map(|(module, _)| module)
-            .collect();
-        if let [only] = declaring.as_slice() {
+        let declarers = self.declarers(kind, name);
+        if let [(only, _)] = &*declarers {
             return Some(only.clone());
         }
         let file = self.file(uri)?;
@@ -989,7 +989,7 @@ impl TypeChecker {
             .imports()
             .iter()
             .filter(|import| matches!(import.exposing, ExposingInfo::All))
-            .filter(|import| declaring.contains(&import.module_name));
+            .filter(|import| declarer(&declarers, &import.module_name).is_some());
         match (through_all.next(), through_all.next()) {
             (Some(import), None) => Some(import.module_name.clone()),
             _ => None,
@@ -1168,7 +1168,23 @@ impl TypeChecker {
 
     /// Get the cached source for a file
     pub fn get_source(&self, uri: &str) -> Option<&str> {
-        self.file(uri).map(|file| file.source.as_str())
+        self.shared_source(uri).map(|source| &**source)
+    }
+
+    /// The source of a file as the index shares it
+    pub fn shared_source(&self, uri: &str) -> Option<&Arc<str>> {
+        self.file(uri).map(|file| &file.source)
+    }
+
+    /// The syntax tree and the source of a file for a question that is asked
+    /// once: the tree is kept only where another question has it kept
+    pub fn read_tree(&self, uri: &str) -> Option<(Tree, &str)> {
+        let file = self.file(uri)?;
+        let tree = match file.tree.get() {
+            Some(kept) => kept.clone()?,
+            None => parse_elm(&file.source)?,
+        };
+        Some((tree, &file.source))
     }
 
     /// Clear cached data for a file
@@ -1317,6 +1333,59 @@ mod tests {
     }
 
     #[test]
+    fn test_a_type_that_many_modules_declare_is_found_by_its_module() {
+        let mut checker = TypeChecker::new();
+        for at in 0..20 {
+            checker.index_file(
+                &format!("file:///Page{at}.elm"),
+                &format!("module Page{at} exposing (..)\n\ntype alias Model =\n    {{ field{at} : Int }}\n"),
+            );
+        }
+        for at in 0..20 {
+            let module = format!("Page{at}");
+            let found = checker.find_field_in_type_alias(&module, "Model", &format!("field{at}"));
+            assert_eq!(found.map(|field| field.module_name), Some(module));
+        }
+        assert!(checker
+            .declared_in("Page", "Model", TypeKind::Alias)
+            .is_none());
+        assert!(checker
+            .declared_in("Page99", "Model", TypeKind::Alias)
+            .is_none());
+    }
+
+    #[test]
+    fn test_trees_are_let_go_once_they_are_of_too_much_text() {
+        let uri = |at: usize| format!("file:///M{at}.elm");
+        let kept = |checker: &TypeChecker, count: usize| {
+            (0..count)
+                .filter(|at| checker.files[&uri(*at)].tree.get().is_some())
+                .count()
+        };
+        let mut checker = TypeChecker::new();
+        let filler = "-".repeat(KEPT_TEXT / 4);
+        for at in 0..5 {
+            checker.index_file(
+                &uri(at),
+                &format!("module M{at} exposing (..)\n\n--{filler}\n\nx =\n    1\n"),
+            );
+        }
+
+        for at in 0..3 {
+            checker.get_tree(&uri(at)).unwrap();
+        }
+        checker.release_trees();
+        assert_eq!(kept(&checker, 5), 3, "few enough to keep");
+
+        for at in 3..5 {
+            checker.get_tree(&uri(at)).unwrap();
+        }
+        checker.release_trees();
+        assert_eq!(kept(&checker, 5), 0);
+        assert!(checker.get_tree(&uri(0)).is_some(), "parsed when asked for");
+    }
+
+    #[test]
     fn test_a_file_may_declare_the_words_after_type_and_after_equals_or_bar() {
         let names = DeclarableNames::of(
             "module Shapes exposing (..)\n\n\ntype alias Size =\n    { width : Float }\n\n\ntype Shape\n    = Square Size\n    | Dot\n\n\narea : Size -> Float\narea size =\n    size.width\n",
@@ -1331,13 +1400,13 @@ mod tests {
 
     #[test]
     fn test_a_file_is_parsed_only_when_its_text_may_declare_the_alias() {
-        let file = IndexedFile::new("module M exposing (..)\n\ntype alias ModelPart =\n    { a : Int }\n\n-- type alias Model\n");
+        let file = IndexedFile::new(Arc::from("module M exposing (..)\n\ntype alias ModelPart =\n    { a : Int }\n\n-- type alias Model\n"));
         let declares =
             |file: &IndexedFile, name: &str| file.type_declaration(TypeKind::Alias, name).is_some();
         assert!(!declares(&file, "Mod"));
         assert!(!declares(&file, "Model"), "a comment declares nothing");
         assert!(declares(&file, "ModelPart"));
-        let unrelated = IndexedFile::new("module N exposing (..)\n\nx = 1\n");
+        let unrelated = IndexedFile::new(Arc::from("module N exposing (..)\n\nx = 1\n"));
         assert!(!declares(&unrelated, "Model"));
         assert!(
             unrelated.tree.get().is_none(),

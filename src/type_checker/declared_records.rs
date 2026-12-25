@@ -10,7 +10,10 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use super::{FieldDefinition, TypeChecker};
+use tree_sitter::Node;
+
+use super::{FieldDefinition, IndexedFile, TypeChecker};
+use crate::parallel;
 
 /// A record that a type alias is, or that a variant of a custom type holds
 #[derive(Debug)]
@@ -81,63 +84,74 @@ impl TypeChecker {
     }
 
     fn read_declared_records(&self) -> DeclaredRecords {
-        let mut found = DeclaredRecords::default();
         // A file whose text has no word after `type` declares no type, and
         // is not parsed for it
-        let declaring = self
+        let declaring: Vec<(&String, &IndexedFile)> = self
             .files
             .iter()
-            .filter(|(_, file)| !file.declarable().custom_types.is_empty());
-        for (uri, file) in declaring {
-            let Some(tree) = file.tree() else { continue };
-            let source = file.source.as_str();
-            let module = self.get_module_name(uri, source);
-            let root = tree.root_node();
-            let mut cursor = root.walk();
-            for declaration in root.children(&mut cursor) {
-                let records = match declaration.kind() {
-                    "type_alias_declaration" => declaration
-                        .child_by_field_name("typeExpression")
-                        .and_then(|body| self.find_record_type_node(body))
-                        .into_iter()
-                        .collect(),
-                    "type_declaration" => {
-                        let mut variants = declaration.walk();
-                        let records: Vec<_> = declaration
-                            .children(&mut variants)
-                            .filter(|variant| variant.kind() == "union_variant")
-                            .filter_map(|variant| self.find_record_in_union_variant(variant))
-                            .collect();
-                        records
-                    }
-                    _ => continue,
-                };
-                let Some(type_name) = declaration
-                    .child_by_field_name("name")
-                    .map(|name| &source[name.byte_range()])
-                else {
-                    continue;
-                };
-                for record in records {
-                    let mut cursor = record.walk();
-                    let fields: HashMap<String, usize> = record
-                        .children(&mut cursor)
-                        .filter(|field| field.kind() == "field_type")
-                        .filter_map(|field| field.child_by_field_name("name"))
-                        .map(|name| (source[name.byte_range()].to_string(), name.id()))
-                        .collect();
-                    let index = found.records.len();
-                    for field in fields.keys() {
-                        found.by_field.entry(field.clone()).or_default().push(index);
-                    }
-                    found.records.push(DeclaredRecord {
-                        uri: uri.clone(),
-                        module: module.clone(),
-                        type_name: type_name.to_string(),
-                        declaration: declaration.id(),
-                        fields,
-                    });
+            .filter(|(_, file)| !file.declarable().custom_types.is_empty())
+            .collect();
+        let read = parallel::map(&declaring, |(uri, file)| self.records_in(uri, file));
+
+        let mut found = DeclaredRecords::default();
+        for record in read.into_iter().flatten() {
+            let index = found.records.len();
+            for field in record.fields.keys() {
+                found.by_field.entry(field.clone()).or_default().push(index);
+            }
+            found.records.push(record);
+        }
+        found
+    }
+
+    /// The records that a file declares
+    fn records_in(&self, uri: &str, file: &IndexedFile) -> Vec<DeclaredRecord> {
+        let Some(tree) = file.tree() else {
+            return Vec::new();
+        };
+        let source = &*file.source;
+        let module = self.get_module_name(uri, source);
+        let mut found = Vec::new();
+        let root = tree.root_node();
+        let mut cursor = root.walk();
+        for declaration in root.children(&mut cursor) {
+            let records: Vec<Node> = match declaration.kind() {
+                "type_alias_declaration" => declaration
+                    .child_by_field_name("typeExpression")
+                    .and_then(|body| self.find_record_type_node(body))
+                    .into_iter()
+                    .collect(),
+                "type_declaration" => {
+                    let mut variants = declaration.walk();
+                    declaration
+                        .children(&mut variants)
+                        .filter(|variant| variant.kind() == "union_variant")
+                        .filter_map(|variant| self.find_record_in_union_variant(variant))
+                        .collect()
                 }
+                _ => continue,
+            };
+            let Some(type_name) = declaration
+                .child_by_field_name("name")
+                .map(|name| &source[name.byte_range()])
+            else {
+                continue;
+            };
+            for record in records {
+                let mut cursor = record.walk();
+                let fields = record
+                    .children(&mut cursor)
+                    .filter(|field| field.kind() == "field_type")
+                    .filter_map(|field| field.child_by_field_name("name"))
+                    .map(|name| (source[name.byte_range()].to_string(), name.id()))
+                    .collect();
+                found.push(DeclaredRecord {
+                    uri: uri.to_string(),
+                    module: module.clone(),
+                    type_name: type_name.to_string(),
+                    declaration: declaration.id(),
+                    fields,
+                });
             }
         }
         found

@@ -1,9 +1,9 @@
 use icu_normalizer::ComposingNormalizerBorrowed;
 use icu_properties::{props::GeneralCategory, CodePointMapData};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime};
 use tower_lsp::lsp_types::*;
 use walkdir::WalkDir;
@@ -12,8 +12,12 @@ use crate::binder::BoundSymbolKind;
 use crate::document::ElmSymbol;
 use crate::module_header;
 pub use crate::module_header::{ExposingInfo, ImportInfo};
-use crate::parser::ElmParser;
+use crate::packages::Packages;
+use crate::parallel;
+use crate::parser::{parse_elm, ElmParser};
+use crate::syntax::visit;
 use crate::type_checker::TypeChecker;
+use references::{Collector, FileUses, References};
 
 mod bindings;
 mod code_actions;
@@ -21,12 +25,14 @@ mod erd;
 mod field_operations;
 mod file_operations;
 mod move_function;
+mod references;
 mod types;
 mod used_imports;
 mod variant_operations;
 
 pub use erd::*;
 pub use types::*;
+pub(crate) use used_imports::Declarations;
 
 /// True when an elm.json lists a lamdera/* package, directly or indirectly.
 /// That makes the project a Lamdera project.
@@ -36,11 +42,6 @@ pub fn depends_on_lamdera(elm_json: &serde_json::Value) -> bool {
             .as_object()
             .is_some_and(|packages| packages.keys().any(|name| name.starts_with("lamdera/")))
     })
-}
-
-/// An LSP position at a tree-sitter point, which counts columns in bytes
-fn position_of(point: tree_sitter::Point) -> Position {
-    Position::new(point.row as u32, point.column as u32)
 }
 
 /// The path without its "." and ".." parts, worked out from the text alone.
@@ -221,11 +222,12 @@ fn says_nothing_is_there(error: &std::io::Error) -> bool {
 }
 
 /// Look at a path the way a read of it would, following links: `Ok` when a
-/// file is there. A missing permission on a directory above it must not pass
-/// for a missing file, or the index would drop a module that is still there.
-fn file_at(path: &Path) -> Result<(), Absent> {
+/// file is there, with its stamp if it has a reliable one. A missing
+/// permission on a directory above it must not pass for a missing file, or
+/// the index would drop a module that is still there.
+fn file_at(path: &Path) -> Result<Option<FileStamp>, Absent> {
     match std::fs::metadata(path) {
-        Ok(metadata) if metadata.is_file() => Ok(()),
+        Ok(metadata) if metadata.is_file() => Ok(FileStamp::of(&metadata)),
         Ok(_) => Err(Absent::Gone),
         Err(e) if says_nothing_is_there(&e) => Err(Absent::Gone),
         Err(e) => Err(Absent::Hidden(e.to_string())),
@@ -246,8 +248,7 @@ const UNSETTLED: Duration = Duration::from_secs(2);
 
 impl FileStamp {
     /// The stamp of a file, or `None` while the file is too fresh to have a reliable one.
-    fn of(path: &Path) -> Option<Self> {
-        let metadata = std::fs::metadata(path).ok()?;
+    fn of(metadata: &std::fs::Metadata) -> Option<Self> {
         let modified = metadata.modified().ok()?;
         // A date well ahead of the clock is as far from the next write as one well behind it
         let settled = match modified.elapsed() {
@@ -280,43 +281,81 @@ pub struct DiskChanges {
 #[derive(Debug, Clone)]
 pub struct ElmModule {
     pub path: PathBuf,
+    /// The file, as the index names it everywhere
+    pub uri: Arc<Url>,
     pub module_name: String,
-    pub symbols: Vec<ElmSymbol>,
+    pub symbols: Arc<Vec<ElmSymbol>>,
     pub imports: Vec<ImportInfo>,
     pub exposing: ExposingInfo,
+    /// What it declares at its top, worked out the first time an import of it
+    /// is asked about
+    declarations: OnceLock<Option<Arc<Declarations>>>,
+}
+
+/// What the index reads out of the text of one file, on whichever thread
+struct FileContents {
+    text: Arc<str>,
+    /// `None` where the file has no module line
+    module_name: Option<String>,
+    symbols: Arc<Vec<ElmSymbol>>,
+    imports: Vec<ImportInfo>,
+    exposing: ExposingInfo,
+    uses: FileUses,
+}
+
+impl FileContents {
+    /// Read `text`, the file at `uri`, in one walk over its syntax tree,
+    /// which comes with it
+    fn of(uri: &Arc<Url>, text: &str) -> Option<(Self, tree_sitter::Tree)> {
+        let tree = parse_elm(text)?;
+        let parser = ElmParser::new();
+        let imports = module_header::imports(&tree, text);
+        let annotations = parser.annotations(&tree, text);
+        let mut symbols = Vec::new();
+        let mut uses = Collector::new(text, &imports);
+        visit(tree.root_node(), |above, place| {
+            symbols.extend(parser.symbol_at(place.node, place.kind, text, &annotations));
+            uses.enter(above, place)
+        });
+        symbols.shrink_to_fit();
+        let contents = Self {
+            module_name: module_header::module_name(&tree, text),
+            symbols: Arc::new(symbols),
+            exposing: module_header::exposing(&tree, text),
+            uses: uses.finish(uri),
+            text: Arc::from(text),
+            imports,
+        };
+        Some((contents, tree))
+    }
+}
+
+/// The text of a file and what it declares, as the index shares them
+pub struct IndexedText {
+    pub text: Arc<str>,
+    pub symbols: Arc<Vec<ElmSymbol>>,
+}
+
+/// What came of reading a file from disk
+enum Read {
+    /// It holds what the index has of it
+    Same,
+    New(Arc<Url>, Box<FileContents>),
+    /// It has no syntax tree, or its path no URL
+    Nothing,
+    Failed(std::io::Error),
 }
 
 /// Cross-file symbol reference
 #[derive(Debug, Clone)]
 pub struct SymbolReference {
-    pub uri: Url,
+    /// Shared by the references of a file, of which there can be many
+    pub uri: Arc<Url>,
     pub range: Range,
     pub is_definition: bool,
     pub kind: Option<BoundSymbolKind>,
     /// For field references, the type alias that contains this field
     pub type_context: Option<String>,
-}
-
-/// A reference as the index keeps it. A large project holds millions, so
-/// the ones of a file share its URI, and what every one of them would say
-/// alike, that it is no definition and has no type context, is left out.
-#[derive(Debug, Clone)]
-struct IndexedReference {
-    uri: Arc<Url>,
-    range: Range,
-    kind: Option<BoundSymbolKind>,
-}
-
-impl IndexedReference {
-    fn to_reference(&self) -> SymbolReference {
-        SymbolReference {
-            uri: Url::clone(&self.uri),
-            range: self.range,
-            is_definition: false,
-            kind: self.kind,
-            type_context: None,
-        }
-    }
 }
 
 /// A symbol definition at a specific position
@@ -338,11 +377,25 @@ pub struct DefinitionSymbol {
 #[derive(Debug, Clone)]
 pub struct GlobalSymbol {
     pub name: String,
-    pub module_name: String,
+    pub module_name: Arc<str>,
     pub kind: SymbolKind,
-    pub definition_uri: Url,
+    pub definition_uri: Arc<Url>,
     pub definition_range: Range,
-    pub signature: Option<String>,
+    pub signature: Option<Arc<str>>,
+}
+
+impl GlobalSymbol {
+    /// `symbol`, which the module `module_name` in the file at `uri` declares
+    pub(crate) fn of(symbol: &ElmSymbol, module_name: &Arc<str>, uri: &Arc<Url>) -> Self {
+        Self {
+            name: symbol.name.clone(),
+            module_name: Arc::clone(module_name),
+            kind: symbol.kind,
+            definition_uri: Arc::clone(uri),
+            definition_range: symbol.definition_range.unwrap_or(symbol.range),
+            signature: symbol.signature.clone(),
+        }
+    }
 }
 
 /// Protected files in Lamdera projects that should not be renamed/moved
@@ -358,30 +411,21 @@ const LAMDERA_PROTECTED_TYPES: &[&str] = &[
     "BackendModel",
 ];
 
-/// Represents an external package dependency
-#[derive(Debug, Clone)]
-pub struct ExternalPackage {
-    pub name: String,    // e.g., "elm/core"
-    pub version: String, // e.g., "1.0.5"
-    pub path: PathBuf,   // Path to package source
-}
-
 /// The workspace index - tracks all symbols across all files
 pub struct Workspace {
     pub root_path: PathBuf,
     pub source_dirs: Vec<PathBuf>,
     pub modules: HashMap<String, ElmModule>,
+    /// The name of the module that each file holds
+    by_path: HashMap<PathBuf, String>,
+    /// The declarations of the project, by the name without its module
     pub symbols: HashMap<String, Vec<GlobalSymbol>>,
-    references: HashMap<String, Vec<IndexedReference>>,
+    references: References,
     pub parser: ElmParser,
     pub type_checker: TypeChecker,
     pub is_lamdera_project: bool,
-    /// External packages (from ~/.elm or elm-stuff)
-    pub external_packages: Vec<ExternalPackage>,
-    /// Symbols from external packages (indexed separately)
-    pub external_symbols: HashMap<String, Vec<GlobalSymbol>>,
-    /// The file of each module of the packages
-    external_modules: HashMap<String, PathBuf>,
+    /// The packages that elm.json lists, from ~/.elm
+    packages: Arc<Packages>,
     /// The source files as the index last read them
     file_stamps: HashMap<PathBuf, Option<FileStamp>>,
     /// elm.json as it was read, or `None` when there was none
@@ -409,14 +453,13 @@ impl Workspace {
             root_path,
             source_dirs: Vec::new(),
             modules: HashMap::new(),
+            by_path: HashMap::new(),
             symbols: HashMap::new(),
-            references: HashMap::new(),
+            references: References::default(),
             parser: ElmParser::new(),
             type_checker: TypeChecker::new(),
             is_lamdera_project: false,
-            external_packages: Vec::new(),
-            external_symbols: HashMap::new(),
-            external_modules: HashMap::new(),
+            packages: Arc::default(),
             file_stamps: HashMap::new(),
             elm_json_text: None,
             listed_source_dirs: Vec::new(),
@@ -445,23 +488,16 @@ impl Workspace {
 
     /// Extract base name from a potentially qualified symbol name (e.g., "Module.func" -> "func")
     fn extract_base_name(qualified_name: &str) -> &str {
-        if qualified_name.contains('.') {
-            qualified_name.rsplit('.').next().unwrap_or(qualified_name)
-        } else {
-            qualified_name
-        }
+        qualified_name
+            .rsplit_once('.')
+            .map_or(qualified_name, |(_, name)| name)
     }
 
-    /// Iterate over non-Evergreen modules with their URIs
-    fn iter_non_evergreen_modules(&self) -> impl Iterator<Item = (&ElmModule, Url)> {
-        self.modules.values().filter_map(|module| {
-            if module.path.to_string_lossy().contains("/Evergreen/") {
-                return None;
-            }
-            Url::from_file_path(&module.path)
-                .ok()
-                .map(|uri| (module, uri))
-        })
+    /// Iterate over the modules that are no Evergreen snapshots
+    fn iter_non_evergreen_modules(&self) -> impl Iterator<Item = &ElmModule> {
+        self.modules
+            .values()
+            .filter(|module| !module.path.to_string_lossy().contains("/Evergreen/"))
     }
 
     /// Sort text edits in reverse order (bottom to top) within each file
@@ -490,12 +526,8 @@ impl Workspace {
             self.spell_source_directories();
         }
 
-        // Index all .elm files
+        // Index all .elm files. The packages are looked at when a question needs them.
         self.index_all_files()?;
-
-        // Index external packages for go-to-definition support
-        self.index_external_packages()?;
-        self.type_checker.know_packages(&self.external_modules);
 
         Ok(())
     }
@@ -556,45 +588,21 @@ impl Workspace {
 
     /// Parse dependencies from elm.json and locate package sources
     fn parse_dependencies(&mut self, json: &serde_json::Value) {
-        let elm_home = Self::get_elm_home();
+        let installed = Self::get_elm_home().join("0.19.1").join("packages");
+        let directories: Vec<PathBuf> = ["direct", "indirect"]
+            .iter()
+            .filter_map(|kind| json["dependencies"][kind].as_object())
+            .flatten()
+            .filter_map(|(name, version)| {
+                let package = installed.join(name.replace('/', std::path::MAIN_SEPARATOR_STR));
+                Some(package.join(version.as_str()?).join("src"))
+            })
+            .filter(|directory| directory.exists())
+            .collect();
+        tracing::info!("Found {} external packages", directories.len());
 
-        if let Some(deps) = json.get("dependencies") {
-            // Parse direct dependencies
-            if let Some(direct) = deps.get("direct") {
-                self.collect_packages(direct, &elm_home);
-            }
-            // Parse indirect dependencies
-            if let Some(indirect) = deps.get("indirect") {
-                self.collect_packages(indirect, &elm_home);
-            }
-        }
-
-        tracing::info!("Found {} external packages", self.external_packages.len());
-    }
-
-    /// Collect packages from a dependencies object
-    fn collect_packages(&mut self, deps: &serde_json::Value, elm_home: &Path) {
-        if let Some(obj) = deps.as_object() {
-            for (name, version) in obj {
-                if let Some(version_str) = version.as_str() {
-                    // Try to find package in elm home
-                    let package_path = elm_home
-                        .join("0.19.1")
-                        .join("packages")
-                        .join(name.replace('/', std::path::MAIN_SEPARATOR_STR))
-                        .join(version_str)
-                        .join("src");
-
-                    if package_path.exists() {
-                        self.external_packages.push(ExternalPackage {
-                            name: name.clone(),
-                            version: version_str.to_string(),
-                            path: package_path,
-                        });
-                    }
-                }
-            }
-        }
+        self.packages = Arc::new(Packages::new(directories));
+        self.type_checker.know_packages(Arc::clone(&self.packages));
     }
 
     /// Get the Elm home directory (~/.elm or ELM_HOME)
@@ -608,93 +616,28 @@ impl Workspace {
         }
     }
 
-    /// Index external packages for go-to-definition support
-    fn index_external_packages(&mut self) -> anyhow::Result<()> {
-        let packages: Vec<_> = self.external_packages.clone();
-
-        for package in &packages {
-            if let Err(e) = self.index_external_package(package) {
-                tracing::warn!("Failed to index package {}: {}", package.name, e);
-            }
-        }
-
-        tracing::info!("Indexed {} external symbols", self.external_symbols.len());
-        Ok(())
-    }
-
-    /// Index a single external package
-    fn index_external_package(&mut self, package: &ExternalPackage) -> anyhow::Result<()> {
-        for entry in WalkDir::new(&package.path)
-            .into_iter()
-            .filter_map(|e| e.ok())
-        {
-            let path = entry.path();
-            if path.extension().is_some_and(|ext| ext == "elm") {
-                self.index_external_file(path, &package.name)?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Index a single external file (only extracts symbols, no references)
-    fn index_external_file(&mut self, path: &Path, _package_name: &str) -> anyhow::Result<()> {
-        let content = std::fs::read_to_string(path)?;
-        let uri = Url::from_file_path(path).map_err(|_| anyhow::anyhow!("Invalid path"))?;
-
-        if let Some(tree) = self.parser.parse(&content) {
-            let symbols = self.parser.extract_symbols(&tree, &content);
-            let module_name = module_header::module_name(&tree, &content).unwrap_or_else(|| {
-                path.file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("Unknown")
-                    .to_string()
-            });
-
-            self.external_modules
-                .insert(module_name.clone(), path.to_path_buf());
-
-            // Add symbols to external index (not the main symbols index)
-            for symbol in &symbols {
-                let global_symbol = GlobalSymbol {
-                    name: symbol.name.clone(),
-                    module_name: module_name.clone(),
-                    kind: symbol.kind,
-                    definition_uri: uri.clone(),
-                    definition_range: symbol.definition_range.unwrap_or(symbol.range),
-                    signature: symbol.signature.clone(),
-                };
-
-                // Index by unqualified name
-                self.external_symbols
-                    .entry(symbol.name.clone())
-                    .or_default()
-                    .push(global_symbol.clone());
-
-                // Index by qualified name
-                let qualified_name = format!("{}.{}", module_name, symbol.name);
-                self.external_symbols
-                    .entry(qualified_name)
-                    .or_default()
-                    .push(global_symbol);
-            }
-        }
-
-        Ok(())
-    }
-
-    /// The .elm files in the source directories. A Lamdera project's
-    /// Evergreen snapshots are left out. What cannot be looked at is noted,
-    /// because the answer is short of it.
-    fn source_files(&mut self) -> Vec<PathBuf> {
+    /// The .elm files in the source directories, each once and with its
+    /// stamp. A Lamdera project's Evergreen snapshots are left out. What cannot
+    /// be looked at is noted, because the answer is short of it.
+    fn source_files(&mut self) -> Vec<(PathBuf, Option<FileStamp>)> {
         let mut files = Vec::new();
         let mut hidden = Vec::new();
+        // Source directories can lie inside one another
+        let mut seen = HashSet::new();
 
         for source_dir in &self.source_dirs {
+            if self.is_lamdera_project && Self::is_evergreen_path(source_dir) {
+                continue;
+            }
             // No part of a module's name starts with a dot, so below a source directory
             // nothing that does is a module or leads to one. macOS keeps ._Main.elm beside
             // Main.elm on a volume without extended attributes, and it is no text.
+            // The snapshots of a Lamdera project outnumber its modules before long.
             let walk = WalkDir::new(source_dir).into_iter().filter_entry(|entry| {
-                entry.depth() == 0 || !entry.file_name().to_string_lossy().starts_with('.')
+                let name = entry.file_name();
+                entry.depth() == 0
+                    || !(name.to_string_lossy().starts_with('.')
+                        || self.is_lamdera_project && name == "Evergreen")
             });
             for entry in walk {
                 let entry = match entry {
@@ -712,19 +655,15 @@ impl Workspace {
                     }
                 };
                 let path = entry.path();
-
-                if self.is_lamdera_project && self.is_evergreen_path(path) {
-                    continue;
-                }
                 let is_elm = path.extension().is_some_and(|ext| ext == "elm");
-                if !is_elm {
+                if !is_elm || !seen.insert(path.to_path_buf()) {
                     continue;
                 }
 
                 // Links are followed, so a link to nothing is left out, such as one
                 // to a module that is still to be generated
                 match file_at(path) {
-                    Ok(()) => files.push(path.to_path_buf()),
+                    Ok(stamp) => files.push((path.to_path_buf(), stamp)),
                     Err(Absent::Gone) => {}
                     Err(Absent::Hidden(reason)) => hidden.push((path.to_path_buf(), reason)),
                 }
@@ -758,14 +697,9 @@ impl Workspace {
 
     /// Note that a source file could not be read. It gets no stamp, so the
     /// next comparison reports it again.
-    pub fn mark_unreadable(&mut self, path: &Path, reason: String) {
+    fn mark_unreadable(&mut self, path: &Path, reason: String) {
         self.file_stamps.insert(path.to_path_buf(), None);
         self.unreadable.insert(path.to_path_buf(), reason);
-    }
-
-    /// Note that a source file was read after all.
-    pub fn mark_read(&mut self, path: &Path) {
-        self.unreadable.remove(path);
     }
 
     /// What is missing from the index, in one sentence, or `None` when every
@@ -802,24 +736,19 @@ impl Workspace {
     /// Compare the source files on disk with what the index last read, and
     /// remember how they look now. The caller brings the index up to date.
     pub fn take_disk_changes(&mut self) -> DiskChanges {
+        // Asked for at the start of a tool call, between two questions
+        self.type_checker.release_trees();
         self.spell_source_directories();
-        let mut current: HashMap<PathBuf, Option<FileStamp>> = self
-            .source_files()
-            .into_iter()
-            .map(|path| {
-                let stamp = FileStamp::of(&path);
-                (path, stamp)
-            })
-            .collect();
+        let mut current: HashMap<PathBuf, Option<FileStamp>> =
+            self.source_files().into_iter().collect();
 
         // A file that the walk does not return is in the index once a document
         // was opened for it: a test or an Evergreen snapshot. It has no stamp
         // until the first comparison, which reads it for that reason. One that
         // could not be read is looked for again in the same way.
         let beyond: Vec<PathBuf> = self
-            .modules
-            .values()
-            .map(|module| &module.path)
+            .by_path
+            .keys()
             .chain(self.unreadable.keys())
             .chain(self.displaced.keys())
             .filter(|path| !current.contains_key(*path))
@@ -828,8 +757,7 @@ impl Workspace {
         let mut gone: Vec<PathBuf> = Vec::new();
         for path in beyond {
             match file_at(&path) {
-                Ok(()) => {
-                    let stamp = FileStamp::of(&path);
+                Ok(stamp) => {
                     current.insert(path, stamp);
                 }
                 Err(Absent::Gone) => gone.push(path),
@@ -873,11 +801,14 @@ impl Workspace {
     /// name another file took. Both are files of the index all the same: the
     /// index that is built after this one has to ask for them again.
     pub fn files_beyond_the_walk(&mut self) -> Vec<PathBuf> {
-        let walked: std::collections::HashSet<PathBuf> = self.source_files().into_iter().collect();
+        let walked: HashSet<PathBuf> = self
+            .source_files()
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect();
         let mut beyond: Vec<PathBuf> = self
-            .modules
-            .values()
-            .map(|module| &module.path)
+            .by_path
+            .keys()
             .chain(self.unreadable.keys())
             .chain(self.displaced.keys())
             .filter(|path| !walked.contains(*path))
@@ -892,19 +823,74 @@ impl Workspace {
     /// building the index anew does not drop them. One that this index has
     /// from its own walk, or that is gone, is passed over.
     pub fn adopt(&mut self, paths: &[PathBuf]) {
-        for path in paths {
-            if self.modules.values().any(|module| module.path == *path) {
-                continue;
-            }
-            match std::fs::read_to_string(path) {
-                Ok(text) => {
-                    if let Ok(uri) = Url::from_file_path(path) {
-                        self.update_file(&uri, &text);
-                    }
+        let missing: Vec<PathBuf> = paths
+            .iter()
+            .filter(|path| !self.by_path.contains_key(*path))
+            .cloned()
+            .collect();
+        for (path, read) in self.read_all(missing) {
+            match read {
+                Read::Failed(e) if says_nothing_is_there(&e) => {}
+                read => {
+                    self.take_in_read(&path, read);
                 }
-                Err(e) if says_nothing_is_there(&e) => {}
-                Err(e) => self.mark_unreadable(path, e.to_string()),
             }
+        }
+    }
+
+    /// Bring the index in step with the files at `paths`, which may have
+    /// changed. The ones that could be read are given back.
+    pub fn read_again(&mut self, paths: Vec<PathBuf>) -> Vec<(Url, IndexedText)> {
+        self.read_all(paths)
+            .into_iter()
+            .filter_map(|(path, read)| self.take_in_read(&path, read))
+            .collect()
+    }
+
+    /// Read the files at `paths`, several at once. That changes nothing in
+    /// the index yet: a file can take its module name from another one, so
+    /// they are taken in one after the other.
+    fn read_all(&self, paths: Vec<PathBuf>) -> Vec<(PathBuf, Read)> {
+        let read = parallel::map(&paths, |path| self.read(path));
+        paths.into_iter().zip(read).collect()
+    }
+
+    fn read(&self, path: &Path) -> Read {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) => return Read::Failed(e),
+        };
+        let Ok(uri) = Url::from_file_path(path) else {
+            return Read::Nothing;
+        };
+        if self.held(&uri, path, &text).is_some() {
+            return Read::Same;
+        }
+        let uri = Arc::new(uri);
+        match FileContents::of(&uri, &text) {
+            Some((contents, _)) => Read::New(uri, Box::new(contents)),
+            None => Read::Nothing,
+        }
+    }
+
+    /// Take in what came of reading the file at `path`. What the index now
+    /// has of it is given back.
+    fn take_in_read(&mut self, path: &Path, read: Read) -> Option<(Url, IndexedText)> {
+        if let Read::Failed(e) = read {
+            self.mark_unreadable(path, e.to_string());
+            return None;
+        }
+        self.unreadable.remove(path);
+        match read {
+            Read::New(uri, contents) => {
+                let indexed = self.take_in(path, &uri, *contents, None);
+                Some((Url::clone(&uri), indexed))
+            }
+            Read::Same => {
+                let module = self.find_module_by_path(path)?;
+                Some((Url::clone(&module.uri), self.indexed_text(module)?))
+            }
+            _ => None,
         }
     }
 
@@ -949,98 +935,36 @@ impl Workspace {
 
     /// Index all .elm files in the workspace
     pub fn index_all_files(&mut self) -> anyhow::Result<()> {
-        let files_to_index = self.source_files();
         // Stamped before the files are read, so a change in between shows up as one later
-        self.file_stamps = files_to_index
-            .iter()
-            .map(|path| (path.clone(), FileStamp::of(path)))
-            .collect();
+        let files = self.source_files();
+        tracing::info!("Indexing {} Elm files", files.len());
 
-        tracing::info!("Indexing {} Elm files", files_to_index.len());
-
+        self.modules.clear();
+        self.by_path.clear();
+        self.symbols.clear();
+        self.references = References::default();
+        self.type_checker.forget_files();
         self.unreadable.clear();
         self.displaced.clear();
+        self.file_stamps = files.iter().cloned().collect();
         // Each file records its references as it is indexed. They depend on
         // the file's own imports alone, so no file has to wait for another.
-        for path in files_to_index {
-            if let Err(e) = self.index_file(&path) {
-                tracing::warn!("Failed to index {:?}: {}", path, e);
-                self.mark_unreadable(&path, e.to_string());
-            }
-        }
+        self.read_again(files.into_iter().map(|(path, _)| path).collect());
 
         Ok(())
     }
 
     /// Check if a path is in the Evergreen directory
-    fn is_evergreen_path(&self, path: &Path) -> bool {
-        path.components().any(|c| {
-            if let std::path::Component::Normal(name) = c {
-                name == "Evergreen"
-            } else {
-                false
-            }
-        })
+    fn is_evergreen_path(path: &Path) -> bool {
+        path.components()
+            .any(|component| component.as_os_str() == "Evergreen")
     }
 
     /// Index a single file
     pub fn index_file(&mut self, path: &Path) -> anyhow::Result<()> {
         let content = std::fs::read_to_string(path)?;
         let uri = Url::from_file_path(path).map_err(|_| anyhow::anyhow!("Invalid path"))?;
-
-        if let Some(tree) = self.parser.parse(&content) {
-            let module_name = module_header::module_name(&tree, &content)
-                .unwrap_or_else(|| self.path_to_module_name(path));
-            if self.has_to_wait(path, &module_name) {
-                self.displaced.insert(path.to_path_buf(), module_name);
-                return Ok(());
-            }
-            let symbols = self.parser.extract_symbols(&tree, &content);
-            let imports = module_header::imports(&tree, &content);
-            let exposing = module_header::exposing(&tree, &content);
-
-            // Index for type checking
-            self.type_checker.index_file(uri.as_str(), &content);
-
-            // Index references from this file
-            self.find_references_in_tree(&tree, &content, &uri, &module_name, &imports);
-
-            // Add symbols to global index
-            for symbol in &symbols {
-                let qualified_name = format!("{}.{}", module_name, symbol.name);
-
-                let global_symbol = GlobalSymbol {
-                    name: symbol.name.clone(),
-                    module_name: module_name.clone(),
-                    kind: symbol.kind,
-                    definition_uri: uri.clone(),
-                    definition_range: symbol.definition_range.unwrap_or(symbol.range),
-                    signature: symbol.signature.clone(),
-                };
-
-                self.symbols
-                    .entry(symbol.name.clone())
-                    .or_default()
-                    .push(global_symbol.clone());
-
-                // Also index by qualified name
-                self.symbols
-                    .entry(qualified_name)
-                    .or_default()
-                    .push(global_symbol);
-            }
-
-            let module = ElmModule {
-                path: path.to_path_buf(),
-                module_name: module_name.clone(),
-                symbols,
-                imports,
-                exposing,
-            };
-
-            self.enter_module(module);
-        }
-
+        self.update_file(&uri, &content);
         Ok(())
     }
 
@@ -1083,34 +1007,31 @@ impl Workspace {
         Some((module_name.as_str(), holder.path.as_path()))
     }
 
-    /// Take the symbols, the references and the types of one file out of the
-    /// index. They are told by the file they come from, not by the name of
-    /// their module, which another file can declare as well.
-    fn drop_contents(&mut self, uri: &Url) {
-        for symbols in self.symbols.values_mut() {
-            symbols.retain(|s| s.definition_uri != *uri);
+    /// Take the symbols, the references and the types of the file of a module
+    /// out of the index. They are told by the file they come from, not by the
+    /// name of the module, which another file can declare as well.
+    fn drop_contents(&mut self, module: &ElmModule) {
+        for symbol in module.symbols.iter() {
+            if let Some(symbols) = self.symbols.get_mut(&symbol.name) {
+                symbols.retain(|symbol| !Arc::ptr_eq(&symbol.definition_uri, &module.uri));
+                if symbols.is_empty() {
+                    self.symbols.remove(&symbol.name);
+                }
+            }
         }
-        self.type_checker.invalidate_file(uri.as_str());
-        for refs in self.references.values_mut() {
-            refs.retain(|r| *r.uri != *uri);
-        }
-        self.references.retain(|_, refs| !refs.is_empty());
+        self.type_checker.invalidate_file(module.uri.as_str());
+        self.references.remove(&module.uri);
     }
 
     /// Take a file out of the index, with the module name if it holds one,
     /// which is returned.
-    fn drop_file(&mut self, uri: &Url, path: &Path) -> Option<String> {
-        let module_name = self
-            .modules
-            .iter()
-            .find(|(_, m)| m.path == path)
-            .map(|(name, _)| name.clone());
-        if let Some(module_name) = &module_name {
-            self.modules.remove(module_name);
-        }
+    fn drop_file(&mut self, path: &Path) -> Option<String> {
         self.displaced.remove(path);
-        self.drop_contents(uri);
-        module_name
+        let module_name = self.by_path.remove(path)?;
+        if let Some(module) = self.modules.remove(&module_name) {
+            self.drop_contents(&module);
+        }
+        Some(module_name)
     }
 
     /// Enter a module under its name. A file that held the name until now
@@ -1119,17 +1040,16 @@ impl Workspace {
     /// in `modules` and of no other. The same file under another spelling
     /// leaves nothing to remember: it is this one.
     fn enter_module(&mut self, module: ElmModule) {
-        let path = module.path.clone();
-        if let Some(before) = self.modules.insert(module.module_name.clone(), module) {
-            if before.path != path {
-                if let Ok(uri) = Url::from_file_path(&before.path) {
-                    self.drop_contents(&uri);
-                }
-                if !is_same_file(&before.path, &path) {
-                    self.displaced.insert(before.path, before.module_name);
-                }
+        if let Some(before) = self.modules.remove(&module.module_name) {
+            self.by_path.remove(&before.path);
+            self.drop_contents(&before);
+            if !is_same_file(&before.path, &module.path) {
+                self.displaced.insert(before.path, before.module_name);
             }
         }
+        self.by_path
+            .insert(module.path.clone(), module.module_name.clone());
+        self.modules.insert(module.module_name.clone(), module);
     }
 
     /// Give a module name that no file holds any more to a file that waits
@@ -1160,75 +1080,117 @@ impl Workspace {
         }
     }
 
-    /// Update a file in the index (called on didChange)
-    pub fn update_file(&mut self, uri: &Url, content: &str) {
-        let path = match uri.to_file_path() {
-            Ok(p) => p,
-            Err(_) => return,
+    /// Update a file in the index (called on didChange). What the index has of
+    /// it is given back, or `None` where the parser made nothing of the text.
+    pub fn update_file(&mut self, uri: &Url, content: &str) -> Option<IndexedText> {
+        self.update(uri, content, false)
+    }
+
+    /// Update a file that a request is about to ask about (called on didOpen).
+    /// Its syntax tree is kept for that request.
+    pub fn open_file(&mut self, uri: &Url, content: &str) -> Option<IndexedText> {
+        self.update(uri, content, true)
+    }
+
+    fn update(&mut self, uri: &Url, content: &str, keep_tree: bool) -> Option<IndexedText> {
+        let path = uri.to_file_path().ok();
+        if let Some(path) = &path {
+            // Every tool call opens its document, which has not changed for the most part
+            if let Some(held) = self.held(uri, path, content) {
+                return Some(held);
+            }
+        }
+        let uri = Arc::new(uri.clone());
+        let read = FileContents::of(&uri, content);
+        match (path, read) {
+            (Some(path), Some((contents, tree))) => {
+                Some(self.take_in(&path, &uri, contents, keep_tree.then_some(tree)))
+            }
+            // Of no file, so of no module that another one could import
+            (None, Some((contents, _))) => Some(IndexedText {
+                text: contents.text,
+                symbols: contents.symbols,
+            }),
+            (Some(path), None) => {
+                self.remove_file_at(&path);
+                None
+            }
+            (None, None) => None,
+        }
+    }
+
+    /// What the index has of a file, if it read this very text of it
+    fn held(&self, uri: &Url, path: &Path, text: &str) -> Option<IndexedText> {
+        let module = self.find_module_by_path(path)?;
+        let held = self.indexed_text(module)?;
+        (*module.uri == *uri && *held.text == *text).then_some(held)
+    }
+
+    fn indexed_text(&self, module: &ElmModule) -> Option<IndexedText> {
+        Some(IndexedText {
+            text: Arc::clone(self.type_checker.shared_source(module.uri.as_str())?),
+            symbols: Arc::clone(&module.symbols),
+        })
+    }
+
+    /// Put `contents` in the place of what the index has of the file at `path`
+    fn take_in(
+        &mut self,
+        path: &Path,
+        uri: &Arc<Url>,
+        contents: FileContents,
+        tree: Option<tree_sitter::Tree>,
+    ) -> IndexedText {
+        let indexed = IndexedText {
+            text: Arc::clone(&contents.text),
+            symbols: Arc::clone(&contents.symbols),
         };
+        let old_module_name = self.drop_file(path);
 
-        let old_module_name = self.drop_file(uri, &path);
-
-        // Re-index the file
-        if let Some(tree) = self.parser.parse(content) {
-            let module_name = module_header::module_name(&tree, content)
-                .unwrap_or_else(|| self.path_to_module_name(&path));
-
-            if self.has_to_wait(&path, &module_name) {
-                self.displaced.insert(path, module_name);
-            } else {
-                let symbols = self.parser.extract_symbols(&tree, content);
-                let imports = module_header::imports(&tree, content);
-                let exposing = module_header::exposing(&tree, content);
-
-                // Re-index for type checking
-                self.type_checker.index_file(uri.as_str(), content);
-
-                // Re-index references for this file
-                self.find_references_in_tree(&tree, content, uri, &module_name, &imports);
-
-                for symbol in &symbols {
-                    let global_symbol = GlobalSymbol {
-                        name: symbol.name.clone(),
-                        module_name: module_name.clone(),
-                        kind: symbol.kind,
-                        definition_uri: uri.clone(),
-                        definition_range: symbol.definition_range.unwrap_or(symbol.range),
-                        signature: symbol.signature.clone(),
-                    };
-
-                    self.symbols
-                        .entry(symbol.name.clone())
-                        .or_default()
-                        .push(global_symbol);
-                }
-
-                let module = ElmModule {
-                    path,
-                    module_name: module_name.clone(),
-                    symbols,
-                    imports,
-                    exposing,
-                };
-
-                self.enter_module(module);
+        let module_name = contents
+            .module_name
+            .unwrap_or_else(|| self.path_to_module_name(path));
+        if self.has_to_wait(path, &module_name) {
+            self.displaced.insert(path.to_path_buf(), module_name);
+        } else {
+            // First, as the file that held the name takes its contents along
+            self.enter_module(ElmModule {
+                path: path.to_path_buf(),
+                uri: Arc::clone(uri),
+                module_name: module_name.clone(),
+                symbols: contents.symbols,
+                imports: contents.imports,
+                exposing: contents.exposing,
+                declarations: OnceLock::new(),
+            });
+            self.type_checker
+                .index_text(uri.as_str(), contents.text, tree);
+            self.references.add(uri, contents.uses);
+            let module_name: Arc<str> = Arc::from(module_name);
+            for symbol in indexed.symbols.iter() {
+                self.symbols
+                    .entry(symbol.name.clone())
+                    .or_default()
+                    .push(GlobalSymbol::of(symbol, &module_name, uri));
             }
         }
 
-        // Under another name now, waiting for one, or no module at all
+        // Under another name now, or waiting for one
         if let Some(module_name) = old_module_name {
             self.restore_displaced(&module_name);
         }
+        indexed
     }
 
     /// Remove a file from the index
     pub fn remove_file(&mut self, uri: &Url) {
-        let path = match uri.to_file_path() {
-            Ok(p) => p,
-            Err(_) => return,
-        };
+        if let Ok(path) = uri.to_file_path() {
+            self.remove_file_at(&path);
+        }
+    }
 
-        if let Some(module_name) = self.drop_file(uri, &path) {
+    fn remove_file_at(&mut self, path: &Path) {
+        if let Some(module_name) = self.drop_file(path) {
             self.restore_displaced(&module_name);
         }
     }
@@ -1241,7 +1203,7 @@ impl Workspace {
         let text = std::fs::read_to_string(new_path)?;
         let new_uri = Url::from_file_path(new_path).map_err(|_| anyhow::anyhow!("Invalid path"))?;
 
-        if !matches!(file_at(old_path), Ok(()) | Err(Absent::Hidden(_))) {
+        if !matches!(file_at(old_path), Ok(_) | Err(Absent::Hidden(_))) {
             if let Ok(old_uri) = Url::from_file_path(old_path) {
                 self.remove_file(&old_uri);
             }
@@ -1267,280 +1229,30 @@ impl Workspace {
             .unwrap_or_else(|| "Unknown".to_string())
     }
 
-    /// Record the symbol usages of one file in the reference index
-    fn find_references_in_tree(
-        &mut self,
-        tree: &tree_sitter::Tree,
-        source: &str,
-        uri: &Url,
-        _current_module: &str,
-        imports: &[ImportInfo],
-    ) {
-        let uri = Arc::new(uri.clone());
-        let mut ancestors = Vec::new();
-        self.walk_for_references(tree.root_node(), source, &uri, imports, &mut ancestors);
-    }
-
-    /// Record the references in `node` and below it. `ancestors` holds the
-    /// nodes above `node`, the root first. A tree-sitter node keeps no link to
-    /// its parent: `Node::parent` searches down from the root, and asking it
-    /// for every identifier took time in the square of the tree's depth.
-    fn walk_for_references<'t>(
-        &mut self,
-        node: tree_sitter::Node<'t>,
-        source: &str,
-        uri: &Arc<Url>,
-        imports: &[ImportInfo],
-        ancestors: &mut Vec<tree_sitter::Node<'t>>,
-    ) {
-        match node.kind() {
-            // A name and the module that it is written after, if any: its
-            // parts are no uses of their own, and `Alias.map` is no use of a
-            // `map` that an import exposes
-            "value_qid" | "upper_case_qid" => {
-                if !Self::is_module_name_in_import(ancestors) {
-                    let text = &source[node.byte_range()];
-                    let kind = Self::classify_reference_kind(node, text, ancestors);
-                    let end = position_of(node.end_position());
-                    // A qualified name refers to its last part
-                    let start = match text.rsplit_once('.') {
-                        Some((_, symbol_name)) => {
-                            Position::new(end.line, end.character - symbol_name.len() as u32)
-                        }
-                        None => position_of(node.start_position()),
-                    };
-                    self.record_reference(text, Range { start, end }, kind, uri, imports);
-                }
-                return;
-            }
-            "lower_case_identifier" | "upper_case_identifier" => {
-                if !Self::is_in_declaration_context(ancestors) {
-                    let text = &source[node.byte_range()];
-                    let kind = Self::classify_reference_kind(node, text, ancestors);
-                    let range = Range {
-                        start: position_of(node.start_position()),
-                        end: position_of(node.end_position()),
-                    };
-                    self.record_reference(text, range, kind, uri, imports);
-                }
-            }
-            _ => {}
-        }
-
-        ancestors.push(node);
-        let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            self.walk_for_references(child, source, uri, imports, ancestors);
-        }
-        ancestors.pop();
-    }
-
-    fn record_reference(
-        &mut self,
-        text: &str,
-        range: Range,
-        kind: Option<BoundSymbolKind>,
-        uri: &Arc<Url>,
-        imports: &[ImportInfo],
-    ) {
-        let resolved_name = self.resolve_reference(text, imports);
-        self.references
-            .entry(resolved_name)
-            .or_default()
-            .push(IndexedReference {
-                uri: Arc::clone(uri),
-                range,
-                kind,
-            });
-    }
-
-    /// The kind of symbol that the identifier `node` refers to, read from the
-    /// nearest of its `ancestors`, which run from the root down to its parent.
-    fn classify_reference_kind(
-        node: tree_sitter::Node,
-        text: &str,
-        ancestors: &[tree_sitter::Node],
-    ) -> Option<BoundSymbolKind> {
-        // The name's own case: `Other.helper` is a function, though its module is capitalized
-        let name = text.rsplit('.').next().unwrap_or(text);
-        let is_uppercase = name.chars().next().is_some_and(|c| c.is_uppercase());
-
-        let mut current = node;
-        for &parent in ancestors.iter().rev() {
-            match parent.kind() {
-                "type_ref" | "type_expression" => {
-                    if is_uppercase {
-                        return Some(BoundSymbolKind::Type);
-                    }
-                    return Some(BoundSymbolKind::TypeVariable);
-                }
-                "value_expr" | "function_call_expr" => {
-                    if is_uppercase {
-                        return Some(BoundSymbolKind::UnionConstructor);
-                    }
-                    return Some(BoundSymbolKind::Function);
-                }
-                "pattern" | "union_pattern" | "case_of_branch" => {
-                    if is_uppercase {
-                        return Some(BoundSymbolKind::UnionConstructor);
-                    }
-                    return Some(BoundSymbolKind::CasePattern);
-                }
-                "field_access_expr" => {
-                    if current.kind() == "lower_case_identifier" {
-                        if let Some(prev) = current.prev_sibling() {
-                            if prev.kind() == "dot" {
-                                return Some(BoundSymbolKind::FieldType);
-                            }
-                        }
-                    }
-                    return Some(BoundSymbolKind::Function);
-                }
-                "record_base_identifier" => {
-                    return Some(BoundSymbolKind::Function);
-                }
-                "field_type" => {
-                    return Some(BoundSymbolKind::FieldType);
-                }
-                "field" => {
-                    if current == node {
-                        return Some(BoundSymbolKind::FieldType);
-                    }
-                }
-                "port_annotation" => {
-                    return Some(BoundSymbolKind::Port);
-                }
-                "exposed_type" => {
-                    return Some(BoundSymbolKind::Type);
-                }
-                "exposed_value" => {
-                    return Some(BoundSymbolKind::Function);
-                }
-                "file" => break,
-                _ => {}
-            }
-            current = parent;
-        }
-
-        if is_uppercase {
-            Some(BoundSymbolKind::UnionConstructor)
-        } else {
-            Some(BoundSymbolKind::Function)
-        }
-    }
-
-    /// A module name directly under an import, its `as` clause or the module
-    /// line, as opposed to a name in their exposing lists
-    fn is_module_name_in_import(ancestors: &[tree_sitter::Node]) -> bool {
-        ancestors.last().is_some_and(|parent| {
-            matches!(
-                parent.kind(),
-                "import_clause" | "as_clause" | "module_declaration"
-            )
-        })
-    }
-
-    /// True when the identifier whose `ancestors` run from the root down to
-    /// its parent declares a name or is part of a module name, rather than
-    /// referring to a symbol
-    fn is_in_declaration_context(ancestors: &[tree_sitter::Node]) -> bool {
-        for (depth, parent) in ancestors.iter().enumerate().rev() {
-            match parent.kind() {
-                "function_declaration_left"
-                | "type_declaration"
-                | "type_alias_declaration"
-                | "port_annotation" => return true,
-                // In a module line or an import, the module's name is no
-                // reference, and an item of its exposing list is one
-                "module_declaration" | "import_clause" => {
-                    let exposed = ancestors[depth + 1..].iter().any(|p| {
-                        matches!(p.kind(), "exposing_list" | "exposed_type" | "exposed_value")
-                    });
-                    return !exposed;
-                }
-                _ => {}
-            }
-        }
-        false
-    }
-
-    fn resolve_reference(&self, name: &str, imports: &[ImportInfo]) -> String {
-        // If already qualified (contains .), return as-is
-        if name.contains('.') {
-            // Check for alias resolution
-            let parts: Vec<&str> = name.splitn(2, '.').collect();
-            if parts.len() == 2 {
-                for import in imports {
-                    if let Some(alias) = &import.alias {
-                        if alias == parts[0] {
-                            return format!("{}.{}", import.module_name, parts[1]);
-                        }
-                    }
-                }
-            }
-            return name.to_string();
-        }
-
-        // Check if it's exposed from an import
-        for import in imports {
-            match &import.exposing {
-                ExposingInfo::All => {
-                    // Could be from this module - we'd need to check
-                }
-                ExposingInfo::Explicit(exposed) => {
-                    // Direct exposure check
-                    if exposed.contains(&name.to_string()) {
-                        return format!("{}.{}", import.module_name, name);
-                    }
-                    // Check for TypeName(..) patterns - only match if name equals the type name
-                    // (the (..) only exposes constructors, which we can't know without the type def)
-                    for exp in exposed {
-                        if exp.ends_with("(..)") {
-                            // Extract the type name from "TypeName(..)"
-                            let type_name = &exp[..exp.len() - 4];
-                            if name == type_name {
-                                return format!("{}.{}", import.module_name, name);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Return unqualified name
-        name.to_string()
-    }
-
     /// Find all references to a symbol
     pub fn find_references(
         &self,
         symbol_name: &str,
         module_name: Option<&str>,
     ) -> Vec<SymbolReference> {
-        let mut results = Vec::new();
-
         let base_name = Self::extract_base_name(symbol_name);
-
-        // Search by exact match first
-        if let Some(refs) = self.references.get(symbol_name) {
-            results.extend(refs.iter().map(IndexedReference::to_reference));
-        }
-
-        // Search by unqualified name
-        if let Some(refs) = self.references.get(base_name) {
-            results.extend(refs.iter().map(IndexedReference::to_reference));
-        }
-
-        // Search all qualified variants
-        let qualified_suffix = format!(".{}", base_name);
-        for (key, refs) in &self.references {
-            if key.ends_with(&qualified_suffix) {
-                // If module_name is specified, only include matching modules
-                if module_name.is_none_or(|mod_name| key.starts_with(mod_name)) {
-                    results.extend(refs.iter().map(IndexedReference::to_reference));
+        let mut results: Vec<SymbolReference> = self
+            .references
+            .of(base_name)
+            .iter()
+            .filter(|uses| match (&uses.module, module_name) {
+                // Without a module, or with the very one that the name was asked with
+                (None, _) | (_, None) => true,
+                (Some(module), Some(wanted)) => {
+                    module.starts_with(wanted)
+                        || symbol_name
+                            .strip_suffix(base_name)
+                            .and_then(|m| m.strip_suffix('.'))
+                            == Some(module)
                 }
-            }
-        }
+            })
+            .flat_map(|uses| uses.references())
+            .collect();
 
         Self::deduplicate_references(&mut results);
         results
@@ -1693,10 +1405,11 @@ impl Workspace {
         _content: &str,
     ) -> Vec<SymbolReference> {
         let mut references = Vec::new();
+        let uri = Arc::new(symbol.uri.clone());
 
         // Add the definition itself
         references.push(SymbolReference {
-            uri: symbol.uri.clone(),
+            uri: Arc::clone(&uri),
             range: symbol.range,
             kind: Some(symbol.kind),
             is_definition: true,
@@ -1726,7 +1439,7 @@ impl Workspace {
             &symbol.name,
             scope_range,
             &source,
-            &symbol.uri,
+            &uri,
             &mut references,
         );
 
@@ -1740,7 +1453,7 @@ impl Workspace {
         name: &str,
         scope_range: &Range,
         source: &str,
-        uri: &Url,
+        uri: &Arc<Url>,
         references: &mut Vec<SymbolReference>,
     ) {
         // Check if this node is within the scope
@@ -1760,7 +1473,7 @@ impl Workspace {
                 // Make sure this is not a qualified reference (which would be a different symbol)
                 if !text.contains('.') {
                     references.push(SymbolReference {
-                        uri: uri.clone(),
+                        uri: Arc::clone(uri),
                         range: node_range,
                         kind: None,
                         is_definition: false,
@@ -1774,7 +1487,7 @@ impl Workspace {
             let text = &source[node.byte_range()];
             if text == name {
                 references.push(SymbolReference {
-                    uri: uri.clone(),
+                    uri: Arc::clone(uri),
                     range: node_range,
                     kind: None,
                     is_definition: false,
@@ -1804,7 +1517,7 @@ impl Workspace {
                     // Include if it's part of value_expr
                     if parent.kind() == "value_qid" || parent.kind() == "value_expr" {
                         references.push(SymbolReference {
-                            uri: uri.clone(),
+                            uri: Arc::clone(uri),
                             range: node_range,
                             kind: None,
                             is_definition: false,
@@ -1901,84 +1614,52 @@ impl Workspace {
             defining_uri.as_str()
         );
 
-        // 1. Get refs stored under the qualified key "DefiningModule.symbol"
-        let qualified_key = format!("{}.{}", defining_module, base_name);
-        if let Some(refs) = self.references.get(&qualified_key) {
-            for r in refs {
-                tracing::debug!(
-                    "  Including qualified ref (key={}): {} {:?}",
-                    qualified_key,
-                    r.uri.as_str(),
-                    r.range
-                );
-                results.push(r.to_reference());
-            }
-        }
-
-        // 2. Get refs stored under the unqualified key "symbol"
-        //    Filter: only include if from defining file OR file imports symbol from defining module
         let owner_exposed = owner_type.map(|t| format!("{}(..)", t));
-        // The module of each file, looked up once per file rather than once per reference
-        let mut modules_by_uri: HashMap<&str, Option<&ElmModule>> = HashMap::new();
-        if let Some(refs) = self.references.get(base_name) {
-            for r in refs {
-                // Always include refs from the defining file
-                if *r.uri == *defining_uri {
-                    tracing::debug!(
-                        "  Including unqualified ref from definition file: {:?}",
-                        r.range
-                    );
-                    results.push(r.to_reference());
-                    continue;
+        for uses in self.references.of(base_name) {
+            let included = match &uses.module {
+                // 1. The uses that an import or a qualifier takes from the module
+                Some(module) => **module == *defining_module,
+                // 2. The bare ones, from the defining file, or from a file that
+                //    imports the symbol from the defining module
+                None => {
+                    uses.uri() == defining_uri
+                        || self.get_module_at_uri(uses.uri()).is_some_and(|module| {
+                            // A module of that name in another file declares its own
+                            module.module_name != defining_module
+                                && Self::exposes_from(
+                                    module,
+                                    defining_module,
+                                    base_name,
+                                    owner_exposed.as_deref(),
+                                )
+                        })
                 }
-
-                // For other files, check if they expose the symbol from the defining module
-                let file_module = *modules_by_uri
-                    .entry(r.uri.as_str())
-                    .or_insert_with(|| self.get_module_at_uri(&r.uri));
-                if let Some(module) = file_module {
-                    // Skip if this file defines the same-named symbol (different module)
-                    if module.module_name != defining_module {
-                        // This ref might be from a local definition or different import
-                        // Only include if the file imports this symbol from the defining module
-                        let symbol_is_exposed = module.imports.iter().any(|imp| {
-                            if imp.module_name != defining_module
-                                && imp.alias.as_deref() != Some(defining_module)
-                            {
-                                return false;
-                            }
-                            match &imp.exposing {
-                                ExposingInfo::All => true,
-                                ExposingInfo::Explicit(names) => names.iter().any(|n| {
-                                    n == base_name
-                                        || n.starts_with(&format!("{}(", base_name))
-                                        || owner_exposed.as_ref() == Some(n)
-                                }),
-                            }
-                        });
-
-                        if symbol_is_exposed {
-                            tracing::debug!(
-                                "  Including exposed unqualified ref from {}: {:?}",
-                                r.uri.as_str(),
-                                r.range
-                            );
-                            results.push(r.to_reference());
-                        } else {
-                            tracing::debug!(
-                                "  Excluding unqualified ref from {} (not exposed from {}): {:?}",
-                                r.uri.as_str(),
-                                defining_module,
-                                r.range
-                            );
-                        }
-                    }
-                }
+            };
+            if included {
+                results.extend(uses.references());
             }
         }
 
         Self::deduplicate_references(&mut results);
         results
+    }
+
+    /// Whether an import of `module` exposes `name` of the module `from`, by
+    /// itself, as a type, or with `owner`, the item that brings the variants
+    /// of its type
+    fn exposes_from(module: &ElmModule, from: &str, name: &str, owner: Option<&str>) -> bool {
+        module
+            .imports
+            .iter()
+            .filter(|import| import.module_name == from || import.alias.as_deref() == Some(from))
+            .any(|import| match &import.exposing {
+                ExposingInfo::All => true,
+                ExposingInfo::Explicit(items) => items.iter().any(|item| {
+                    item.strip_prefix(name)
+                        .is_some_and(|rest| rest.is_empty() || rest.starts_with('('))
+                        || owner == Some(item)
+                }),
+            })
     }
 
     /// The name of the module that the indexed file at `uri` declares
@@ -1988,9 +1669,7 @@ impl Workspace {
 
     /// Get module info for a URI
     fn get_module_at_uri(&self, uri: &Url) -> Option<&ElmModule> {
-        self.modules
-            .values()
-            .find(|m| Url::from_file_path(&m.path).ok().as_ref() == Some(uri))
+        self.find_module_by_path(&uri.to_file_path().ok()?)
     }
 
     /// The definition that `name` means in the file at `uri`, where it is
@@ -2025,12 +1704,10 @@ impl Workspace {
         qualifier: Option<&str>,
         name: &str,
     ) -> Option<&GlobalSymbol> {
-        let declared: Vec<&GlobalSymbol> = [&self.symbols, &self.external_symbols]
-            .into_iter()
-            .filter_map(|index| index.get(name))
-            .flatten()
-            .collect();
-        let declared_in = |module: &str| declared.iter().copied().find(|s| s.module_name == module);
+        let declared_in = |module: &str| {
+            self.declared_in_project(module, name)
+                .or_else(|| self.packages.declaration_in(module, name))
+        };
         let file = self.get_module_at_uri(uri);
         // The file's imports, then those that every module has without writing them
         let defaults = crate::module_header::default_imports();
@@ -2081,60 +1758,41 @@ impl Workspace {
         own.or_else(|| exposing(true)).or_else(|| exposing(false))
     }
 
-    /// Find definition of a symbol
-    pub fn find_definition(&self, symbol_name: &str) -> Option<&GlobalSymbol> {
-        // Try exact match first in local symbols
-        if let Some(symbols) = self.symbols.get(symbol_name) {
-            if let Some(sym) = symbols.first() {
-                return Some(sym);
-            }
-        }
-
-        let base_name = Self::extract_base_name(symbol_name);
-
-        // Try base name in local symbols
-        if let Some(symbols) = self.symbols.get(base_name) {
-            if let Some(sym) = symbols.first() {
-                return Some(sym);
-            }
-        }
-
-        // Fall back to external packages
-        if let Some(symbols) = self.external_symbols.get(symbol_name) {
-            if let Some(sym) = symbols.first() {
-                return Some(sym);
-            }
-        }
-
-        // Try base name in external packages
-        if let Some(symbols) = self.external_symbols.get(base_name) {
-            if let Some(sym) = symbols.first() {
-                return Some(sym);
-            }
-        }
-
-        None
+    /// The declaration of `name` in the module of the project called `module`
+    fn declared_in_project(&self, module: &str, name: &str) -> Option<&GlobalSymbol> {
+        self.symbols
+            .get(name)?
+            .iter()
+            .find(|symbol| *symbol.module_name == *module)
     }
 
-    /// Get all symbols matching a name (searches both qualified and unqualified)
+    /// Find definition of a symbol: in the module that it is written with, or
+    /// else in any, those of the project before the packages'
+    pub fn find_definition(&self, symbol_name: &str) -> Option<&GlobalSymbol> {
+        let (module, name) = match symbol_name.rsplit_once('.') {
+            Some((module, name)) => (Some(module), name),
+            None => (None, symbol_name),
+        };
+        module
+            .and_then(|module| self.declared_in_project(module, name))
+            .or_else(|| self.symbols.get(name)?.first())
+            .or_else(|| self.packages.declaration_in(module?, name))
+            .or_else(|| self.packages.declaration(name))
+    }
+
+    /// The declarations of the project that a name fits, given with its
+    /// module or without
     pub fn get_symbols(&self, name: &str) -> Vec<&GlobalSymbol> {
-        let mut results = Vec::new();
-
-        // Direct lookup
-        if let Some(symbols) = self.symbols.get(name) {
-            results.extend(symbols.iter());
+        match name.rsplit_once('.') {
+            Some((module, name)) => self
+                .symbols
+                .get(name)
+                .into_iter()
+                .flatten()
+                .filter(|symbol| *symbol.module_name == *module)
+                .collect(),
+            None => self.symbols.get(name).into_iter().flatten().collect(),
         }
-
-        // If not qualified, also search qualified names
-        if !name.contains('.') {
-            for (key, symbols) in &self.symbols {
-                if key.ends_with(&format!(".{}", name)) {
-                    results.extend(symbols.iter());
-                }
-            }
-        }
-
-        results
     }
 
     /// Get module by name
@@ -2154,7 +1812,7 @@ impl Workspace {
 
     /// Find a module by its file path
     fn find_module_by_path(&self, path: &Path) -> Option<&ElmModule> {
-        self.modules.values().find(|m| m.path == *path)
+        self.modules.get(self.by_path.get(path)?)
     }
 
     /// Get the module name from a URI
@@ -2658,8 +2316,12 @@ mod tests {
         // The two calls on the last line of Main, each recorded by its
         // qualified identifier alone. A second pass over the files used to
         // make twice as many.
-        let calls = workspace.references["Utils.greet"]
+        let calls = workspace
+            .references
+            .of("greet")
             .iter()
+            .filter(|uses| uses.module.as_deref() == Some("Utils"))
+            .flat_map(|uses| uses.references())
             .filter(|r| r.uri.path().ends_with("/Main.elm") && r.range.start.line == 7)
             .count();
         assert_eq!(calls, 2);
@@ -2700,6 +2362,51 @@ mod tests {
         // Not `Identity.Active` on line 8, nor `List.map` on line 18
         assert_eq!(lines_in_main("Active", Some("Status")), vec![13]);
         assert_eq!(lines_in_main("map", None), vec![13]);
+    }
+
+    #[test]
+    fn test_a_file_opened_with_the_text_that_the_index_has_is_not_read_again() {
+        let (temp_dir, mut workspace) = create_test_workspace();
+        let uri = Url::from_file_path(temp_dir.path().join("src").join("A.elm")).unwrap();
+        let text = "module A exposing (..)\n\n\nhello =\n    1\n";
+
+        let first = workspace.open_file(&uri, text).unwrap();
+        let again = workspace.open_file(&uri, text).unwrap();
+        assert!(Arc::ptr_eq(&first.symbols, &again.symbols));
+
+        let edited = workspace
+            .open_file(&uri, &text.replace("hello", "goodbye"))
+            .unwrap();
+        assert!(!Arc::ptr_eq(&first.symbols, &edited.symbols));
+        assert!(workspace.get_symbols("hello").is_empty());
+        assert_eq!(workspace.get_symbols("goodbye").len(), 1);
+    }
+
+    #[test]
+    fn test_a_bare_name_means_what_the_file_imports_whichever_file_came_last() {
+        let (temp_dir, mut workspace) = create_test_workspace();
+        let src = temp_dir.path().join("src");
+        let uri_of = |name: &str| Url::from_file_path(src.join(name)).unwrap();
+        let declaring =
+            |module: &str| format!("module {module} exposing (..)\n\n\nhello =\n    1\n");
+        let user =
+            "module Main exposing (..)\n\nimport B exposing (hello)\n\n\nmain =\n    hello\n";
+        workspace.open_file(&uri_of("Main.elm"), user);
+
+        for order in [["A", "B", "C"], ["C", "B", "A"], ["A", "C", "B"]] {
+            for module in order {
+                let uri = uri_of(&format!("{module}.elm"));
+                workspace.remove_file(&uri);
+                workspace.open_file(&uri, &declaring(module));
+            }
+            let meant = |qualifier| {
+                workspace
+                    .find_definition_from(&uri_of("Main.elm"), qualifier, "hello")
+                    .map(|symbol| symbol.module_name.to_string())
+            };
+            assert_eq!(meant(None).as_deref(), Some("B"));
+            assert_eq!(meant(Some("B")).as_deref(), Some("B"));
+        }
     }
 
     #[test]
@@ -3613,7 +3320,7 @@ mod tests {
         fs::write(&b, "--\n").unwrap();
         dated(&b);
         assert_eq!(workspace.take_disk_changes().changed, vec![b.clone()]);
-        workspace.mark_read(&b);
+        workspace.read_again(vec![b.clone()]);
         assert_eq!(workspace.unreadable_files(), None);
         assert_eq!(workspace.take_disk_changes(), DiskChanges::default());
 
@@ -3762,7 +3469,9 @@ mod tests {
         let mut workspace = Workspace::new(temp_dir.path().to_path_buf());
         workspace.initialize().unwrap();
 
-        assert_eq!(workspace.source_files(), vec![src.join("Main.elm")]);
+        let files = workspace.source_files();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].0, src.join("Main.elm"));
     }
 
     #[test]

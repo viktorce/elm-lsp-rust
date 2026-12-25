@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::RangeInclusive;
+use std::sync::Arc;
 
 use serde::Serialize;
 use tree_sitter::{Node, Tree};
@@ -64,7 +65,7 @@ pub(super) struct Use {
 
 /// What a module declares at its top
 #[derive(Debug, Default)]
-pub(super) struct Declarations {
+pub(crate) struct Declarations {
     /// Functions, values and ports
     values: HashSet<String>,
     /// Each custom type with its variants
@@ -75,7 +76,7 @@ pub(super) struct Declarations {
 }
 
 impl Declarations {
-    fn of(tree: &Tree, source: &str) -> Self {
+    pub(crate) fn of(tree: &Tree, source: &str) -> Self {
         let text = |node: Node| source[node.byte_range()].to_string();
         let first = |node: Node, kind: &str| {
             let mut cursor = node.walk();
@@ -348,14 +349,6 @@ impl Workspace {
             .collect();
         let mut own_used = BTreeSet::new();
 
-        // What each imported module declares, read once
-        let mut known: HashMap<&str, Option<Declarations>> = HashMap::new();
-        for import in &imports {
-            known
-                .entry(import.module_name.as_str())
-                .or_insert_with(|| self.declarations_of(&import.module_name));
-        }
-
         let mut used: BTreeMap<String, UsedImport> = BTreeMap::new();
         let mut add = |module: &str, qualifier: Option<&(String, Written)>, items: Vec<String>| {
             let import = used
@@ -377,7 +370,7 @@ impl Workspace {
             role,
         } in &uses
         {
-            let declared = |import: &ImportInfo| known[import.module_name.as_str()].as_ref();
+            let declared = |import: &ImportInfo| self.declarations_of(&import.module_name);
             match qualifier {
                 Some(written) => {
                     let qualifier = &written.0;
@@ -423,7 +416,7 @@ impl Workspace {
                                 Vec::new()
                             }
                             (ExposingInfo::Explicit(items), declarations) => {
-                                listed(items, name, *role, declarations)
+                                listed(items, name, *role, declarations.as_deref())
                             }
                         };
                         if !items.is_empty() {
@@ -456,19 +449,18 @@ impl Workspace {
     /// module: one of the project's, or one of a package's. What a module of
     /// the core that every module imports exposes, where the index does not
     /// know the core.
-    pub(super) fn declarations_of(&self, module: &str) -> Option<Declarations> {
+    pub(super) fn declarations_of(&self, module: &str) -> Option<Arc<Declarations>> {
         if let Some(found) = self.modules.get(module) {
-            let uri = tower_lsp::lsp_types::Url::from_file_path(&found.path).ok()?;
-            let tree = self.type_checker.get_tree(uri.as_str())?;
-            let source = self.type_checker.get_source(uri.as_str())?;
-            return Some(Declarations::of(tree, source));
+            let read = || {
+                let (tree, source) = self.type_checker.read_tree(found.uri.as_str())?;
+                Some(Arc::new(Declarations::of(&tree, source)))
+            };
+            return found.declarations.get_or_init(read).clone();
         }
-        let Some(path) = self.external_modules.get(module) else {
-            return Declarations::core(module);
-        };
-        let source = std::fs::read_to_string(path).ok()?;
-        let tree = self.parser.parse(&source)?;
-        Some(Declarations::of(&tree, &source))
+        match self.packages.module(module) {
+            Some(package) => package.declarations().cloned(),
+            None => Declarations::core(module).map(Arc::new),
+        }
     }
 }
 

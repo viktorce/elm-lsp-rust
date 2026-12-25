@@ -1,30 +1,39 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::Arc;
 use tower_lsp::lsp_types::*;
 use tree_sitter::{Language, Parser, Tree};
 
 use crate::document::{ElmSymbol, VariantInfo};
+use crate::syntax::{visit, NodeKind};
 
-fn elm_language() -> Language {
+pub(crate) fn elm_language() -> Language {
     tree_sitter_elm::LANGUAGE.into()
 }
 
-/// Parse Elm source with a parser of its own, so that any thread can call it
-pub fn parse_elm(source: &str) -> Option<Tree> {
-    let mut parser = Parser::new();
-    parser.set_language(&elm_language()).ok()?;
-    parser.parse(source, None)
+thread_local! {
+    /// The parser of each thread. It keeps the memory it works in from one
+    /// file to the next.
+    static PARSER: RefCell<Option<Parser>> = RefCell::new({
+        let mut parser = Parser::new();
+        parser.set_language(&elm_language()).ok().map(|()| parser)
+    });
 }
 
-pub struct ElmParser {
-    _parser: Parser,
+/// Parse Elm source, on any thread
+pub fn parse_elm(source: &str) -> Option<Tree> {
+    PARSER.with_borrow_mut(|parser| parser.as_mut()?.parse(source, None))
 }
+
+/// The annotation of each function of a file: its text, and the place of the
+/// function's name in it
+pub(crate) type Annotations = HashMap<String, (String, Range)>;
+
+pub struct ElmParser;
 
 impl ElmParser {
     pub fn new() -> Self {
-        let mut parser = Parser::new();
-        parser
-            .set_language(&elm_language())
-            .expect("Failed to load Elm grammar");
-        Self { _parser: parser }
+        Self
     }
 
     pub fn parse(&self, source: &str) -> Option<Tree> {
@@ -32,26 +41,26 @@ impl ElmParser {
     }
 
     pub fn extract_symbols(&self, tree: &Tree, source: &str) -> Vec<ElmSymbol> {
+        let annotations = self.annotations(tree, source);
         let mut symbols = Vec::new();
-        let root = tree.root_node();
-
-        // First pass: collect type annotations (they're siblings to value_declaration)
-        // Store (signature_text, name_range) where name_range is the range of the function name in the annotation
-        let mut type_annotations: std::collections::HashMap<String, (String, Range)> =
-            std::collections::HashMap::new();
-        let mut cursor = root.walk();
-        for child in root.children(&mut cursor) {
-            if child.kind() == "type_annotation" {
-                if let Some((name, sig, name_range)) = self.parse_type_annotation(child, source) {
-                    type_annotations.insert(name, (sig, name_range));
-                }
-            }
-        }
-
-        // Second pass: extract all symbols
-        self.walk_node(root, source, &mut symbols, &type_annotations);
-
+        visit(tree.root_node(), |_, place| {
+            symbols.extend(self.symbol_at(place.node, place.kind, source, &annotations));
+            // These hold no declaration
+            !matches!(place.kind, NodeKind::ValueQid | NodeKind::UpperCaseQid)
+        });
         symbols
+    }
+
+    /// The annotations at the top of a file. They stand beside the
+    /// declarations that they are of.
+    pub(crate) fn annotations(&self, tree: &Tree, source: &str) -> Annotations {
+        let root = tree.root_node();
+        let mut cursor = root.walk();
+        root.children(&mut cursor)
+            .filter(|child| child.kind() == "type_annotation")
+            .filter_map(|child| self.parse_type_annotation(child, source))
+            .map(|(name, signature, range)| (name, (signature, range)))
+            .collect()
     }
 
     /// The stretches of a file that the parser could not read: each declaration that is
@@ -85,40 +94,20 @@ impl ElmParser {
         None
     }
 
-    fn walk_node(
+    /// The symbol that `node`, of the kind `kind`, declares, if it declares one
+    pub(crate) fn symbol_at(
         &self,
         node: tree_sitter::Node,
+        kind: NodeKind,
         source: &str,
-        symbols: &mut Vec<ElmSymbol>,
-        type_annotations: &std::collections::HashMap<String, (String, Range)>,
-    ) {
-        match node.kind() {
-            "value_declaration" => {
-                if let Some(symbol) = self.parse_value_declaration(node, source, type_annotations) {
-                    symbols.push(symbol);
-                }
-            }
-            "type_declaration" => {
-                if let Some(symbol) = self.parse_type_declaration(node, source) {
-                    symbols.push(symbol);
-                }
-            }
-            "type_alias_declaration" => {
-                if let Some(symbol) = self.parse_type_alias_declaration(node, source) {
-                    symbols.push(symbol);
-                }
-            }
-            "port_annotation" => {
-                if let Some(symbol) = self.parse_port_annotation(node, source) {
-                    symbols.push(symbol);
-                }
-            }
-            _ => {}
-        }
-
-        let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            self.walk_node(child, source, symbols, type_annotations);
+        annotations: &Annotations,
+    ) -> Option<ElmSymbol> {
+        match kind {
+            NodeKind::ValueDeclaration => self.parse_value_declaration(node, source, annotations),
+            NodeKind::TypeDeclaration => self.parse_type_declaration(node, source),
+            NodeKind::TypeAliasDeclaration => self.parse_type_alias_declaration(node, source),
+            NodeKind::PortAnnotation => self.parse_port_annotation(node, source),
+            _ => None,
         }
     }
 
@@ -126,7 +115,7 @@ impl ElmParser {
         &self,
         node: tree_sitter::Node,
         source: &str,
-        type_annotations: &std::collections::HashMap<String, (String, Range)>,
+        type_annotations: &Annotations,
     ) -> Option<ElmSymbol> {
         let mut name = None;
         let mut name_range = None;
@@ -147,7 +136,7 @@ impl ElmParser {
 
         // Look up the type annotation from the pre-collected map
         let (signature, type_annotation_range) = match type_annotations.get(&name) {
-            Some((sig, range)) => (Some(sig.clone()), Some(*range)),
+            Some((sig, range)) => (Some(Arc::from(sig.as_str())), Some(*range)),
             None => (None, None),
         };
 
@@ -174,7 +163,7 @@ impl ElmParser {
                 let mut symbol = ElmSymbol::new(name, SymbolKind::ENUM, full_range);
                 // definition_range is just the identifier name (for renaming)
                 symbol.definition_range = Some(name_range);
-                symbol.signature = Some(self.node_text(node, source).to_string());
+                symbol.signature = Some(Arc::from(self.node_text(node, source)));
 
                 self.extract_type_constructors(node, source, &mut symbol);
 
@@ -221,7 +210,7 @@ impl ElmParser {
                 let mut symbol = ElmSymbol::new(name, SymbolKind::STRUCT, full_range);
                 // definition_range is just the identifier name (for renaming)
                 symbol.definition_range = Some(name_range);
-                symbol.signature = Some(self.node_text(node, source).to_string());
+                symbol.signature = Some(Arc::from(self.node_text(node, source)));
                 return Some(symbol);
             }
         }
@@ -238,7 +227,7 @@ impl ElmParser {
                 let mut symbol = ElmSymbol::new(name, SymbolKind::INTERFACE, full_range);
                 // definition_range is just the identifier name (for renaming)
                 symbol.definition_range = Some(name_range);
-                symbol.signature = Some(self.node_text(node, source).to_string());
+                symbol.signature = Some(Arc::from(self.node_text(node, source)));
                 return Some(symbol);
             }
         }

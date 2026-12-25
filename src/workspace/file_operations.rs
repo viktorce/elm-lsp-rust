@@ -8,10 +8,11 @@ use std::path::{Path, PathBuf};
 use tower_lsp::lsp_types::*;
 
 use super::{
-    composed, is_module_segment, is_same_file, normalized, FileOperationResult, Workspace,
-    LAMDERA_PROTECTED_FILES,
+    composed, is_module_segment, is_same_file, normalized, ElmModule, FileOperationResult,
+    Workspace, LAMDERA_PROTECTED_FILES,
 };
-use crate::parser::ElmParser;
+use crate::parallel;
+use crate::parser::{parse_elm, ElmParser};
 
 /// Check if a file is a protected Lamdera file (must be at root of src/)
 fn is_lamdera_protected_file(path: &Path) -> bool {
@@ -238,118 +239,114 @@ impl Workspace {
         skip_uri: &Url,
         changes: &mut HashMap<Url, Vec<TextEdit>>,
     ) -> anyhow::Result<usize> {
-        let qualified_pattern = format!("{}.", old_module);
-        let mut files_updated = 0;
-
-        for module in self.modules.values() {
-            let file_uri =
-                Url::from_file_path(&module.path).map_err(|_| anyhow::anyhow!("Invalid path"))?;
-
-            // Skip Evergreen files
-            if module.path.to_string_lossy().contains("/Evergreen/") {
-                continue;
-            }
-
-            // Skip the file being renamed/moved (already handled)
-            if &file_uri == skip_uri {
-                continue;
-            }
-
+        // Read from disk: after an earlier rename the importers can say something
+        // else there than in the index, which a client tells of the renamed file alone.
+        // The file being renamed or moved is handled already.
+        let others: Vec<&ElmModule> = self
+            .iter_non_evergreen_modules()
+            .filter(|module| *module.uri != *skip_uri)
+            .collect();
+        let edits = parallel::map(&others, |module| {
             let content = std::fs::read_to_string(&module.path)?;
-            // A file that never writes the name neither imports the module nor uses it
-            if !content.contains(old_module) {
-                continue;
-            }
-            let Some(tree) = self.parser.parse(&content) else {
-                continue;
-            };
-            let header = header_clauses(&tree);
+            std::io::Result::Ok(importer_edits(&content, old_module, new_module))
+        });
 
-            // Find all import statements for the old module
-            let imports: Vec<(tree_sitter::Node, tree_sitter::Node)> = header
-                .iter()
-                .filter_map(|(clause, name)| Some((*clause, (*name)?)))
-                .filter(|(clause, name)| {
-                    clause.kind() == "import_clause" && &content[name.byte_range()] == old_module
-                })
-                .collect();
-            for (_, name) in &imports {
-                changes.entry(file_uri.clone()).or_default().push(TextEdit {
-                    range: self.parser.node_to_range(*name),
-                    new_text: new_module.to_string(),
-                });
-                files_updated += 1;
-            }
-
-            // "Utils.greet" means the renamed module only in a file that imports it
-            // under its own name. With "import Utils as U" the file says "U.greet",
-            // and in a file without the import "Utils" is the alias of another module.
-            let imports_it_by_name = imports
-                .iter()
-                .any(|(clause, _)| clause.child_by_field_name("asClause").is_none());
-            if !imports_it_by_name {
-                continue;
-            }
-
-            // Also check for qualified references like "OldModule.function"
-            // This handles cases where the module is used with qualification
-            for (line_num, line) in content.lines().enumerate() {
-                // The lines of the module declaration and of the imports hold
-                // the names of modules and no use of one
-                let in_the_header = || {
-                    header.iter().any(|(clause, _)| {
-                        (clause.start_position().row..=clause.end_position().row)
-                            .contains(&line_num)
-                    })
-                };
-                if !line.contains(&qualified_pattern) || in_the_header() {
-                    continue;
-                }
-
-                // Find all occurrences in the line
-                let mut search_start = 0;
-                while let Some(pos) = line[search_start..].find(&qualified_pattern) {
-                    let actual_pos = search_start + pos;
-
-                    // Make sure it's not part of a larger identifier
-                    let before_ok = !line[..actual_pos]
-                        .chars()
-                        .next_back()
-                        .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '.');
-
-                    // "Utils.Extra.pad" names the module Utils.Extra, which lies below
-                    // the renamed one and keeps its name: an upper-case word with a
-                    // dot behind it is one more part of a module's name
-                    let after = &line[actual_pos + qualified_pattern.len()..];
-                    let word_end = after
-                        .find(|c: char| !(c.is_alphanumeric() || c == '_'))
-                        .unwrap_or(after.len());
-                    let names_a_module_below =
-                        after.starts_with(char::is_uppercase) && after[word_end..].starts_with('.');
-
-                    if before_ok && !names_a_module_below {
-                        changes.entry(file_uri.clone()).or_default().push(TextEdit {
-                            range: Range {
-                                start: Position {
-                                    line: line_num as u32,
-                                    character: actual_pos as u32,
-                                },
-                                end: Position {
-                                    line: line_num as u32,
-                                    character: (actual_pos + old_module.len()) as u32,
-                                },
-                            },
-                            new_text: new_module.to_string(),
-                        });
-                    }
-
-                    search_start = actual_pos + qualified_pattern.len();
-                }
+        let mut files_updated = 0;
+        for (module, edits) in others.iter().zip(edits) {
+            let (imports, edits) = edits?;
+            files_updated += imports;
+            if !edits.is_empty() {
+                changes
+                    .entry(Url::clone(&module.uri))
+                    .or_default()
+                    .extend(edits);
             }
         }
-
         Ok(files_updated)
     }
+}
+
+/// How often `content` imports `old_module`, and the edits that make it name
+/// `new_module` instead, there and where it is a qualifier
+fn importer_edits(content: &str, old_module: &str, new_module: &str) -> (usize, Vec<TextEdit>) {
+    let mut edits = Vec::new();
+    // A file that never writes the name neither imports the module nor uses it
+    if !content.contains(old_module) {
+        return (0, edits);
+    }
+    let Some(tree) = parse_elm(content) else {
+        return (0, edits);
+    };
+    let header = header_clauses(&tree);
+
+    // Find all import statements for the old module
+    let imports: Vec<(tree_sitter::Node, tree_sitter::Node)> = header
+        .iter()
+        .filter_map(|(clause, name)| Some((*clause, (*name)?)))
+        .filter(|(clause, name)| {
+            clause.kind() == "import_clause" && &content[name.byte_range()] == old_module
+        })
+        .collect();
+    let parser = ElmParser::new();
+    edits.extend(imports.iter().map(|(_, name)| TextEdit {
+        range: parser.node_to_range(*name),
+        new_text: new_module.to_string(),
+    }));
+
+    // "Utils.greet" means the renamed module only in a file that imports it
+    // under its own name. With "import Utils as U" the file says "U.greet",
+    // and in a file without the import "Utils" is the alias of another module.
+    let imports_it_by_name = imports
+        .iter()
+        .any(|(clause, _)| clause.child_by_field_name("asClause").is_none());
+    if !imports_it_by_name {
+        return (imports.len(), edits);
+    }
+
+    // Also check for qualified references like "OldModule.function"
+    // This handles cases where the module is used with qualification
+    let qualified_pattern = format!("{}.", old_module);
+    for (line_num, line) in content.lines().enumerate() {
+        // The lines of the module declaration and of the imports hold
+        // the names of modules and no use of one
+        let in_the_header = || {
+            header.iter().any(|(clause, _)| {
+                (clause.start_position().row..=clause.end_position().row).contains(&line_num)
+            })
+        };
+        if !line.contains(&qualified_pattern) || in_the_header() {
+            continue;
+        }
+
+        for (at, _) in line.match_indices(&qualified_pattern) {
+            // Make sure it's not part of a larger identifier
+            let before_ok = !line[..at]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '.');
+
+            // "Utils.Extra.pad" names the module Utils.Extra, which lies below
+            // the renamed one and keeps its name: an upper-case word with a
+            // dot behind it is one more part of a module's name
+            let after = &line[at + qualified_pattern.len()..];
+            let word_end = after
+                .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+                .unwrap_or(after.len());
+            let names_a_module_below =
+                after.starts_with(char::is_uppercase) && after[word_end..].starts_with('.');
+
+            if before_ok && !names_a_module_below {
+                edits.push(TextEdit {
+                    range: Range {
+                        start: Position::new(line_num as u32, at as u32),
+                        end: Position::new(line_num as u32, (at + old_module.len()) as u32),
+                    },
+                    new_text: new_module.to_string(),
+                });
+            }
+        }
+    }
+    (imports.len(), edits)
 }
 
 /// The module declaration and the imports at the top of a file, each with

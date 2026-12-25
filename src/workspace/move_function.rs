@@ -240,7 +240,7 @@ impl Workspace {
         // 5. Update references in other files to use qualified name
         for r in &refs {
             // Skip references in source and target files (handled separately)
-            if r.uri == *source_uri || r.uri == target_uri {
+            if *r.uri == *source_uri || *r.uri == target_uri {
                 continue;
             }
 
@@ -261,7 +261,7 @@ impl Workspace {
                 if has_target_import {
                     // Already imports target, just update the reference
                     reference_edits
-                        .entry(r.uri.clone())
+                        .entry(Url::clone(&r.uri))
                         .or_default()
                         .push(TextEdit {
                             range: r.range,
@@ -273,7 +273,7 @@ impl Workspace {
                     let import_line = find_import_insertion_point(&ref_content);
 
                     reference_edits
-                        .entry(r.uri.clone())
+                        .entry(Url::clone(&r.uri))
                         .or_default()
                         .push(TextEdit {
                             range: Range {

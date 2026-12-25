@@ -1,6 +1,7 @@
 use dashmap::DashMap;
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 use tower_lsp::jsonrpc::Result;
 use tower_lsp::lsp_types::*;
 use tower_lsp::{Client, LanguageServer};
@@ -8,7 +9,7 @@ use tower_lsp::{Client, LanguageServer};
 use crate::diagnostics::{DiagnosticsProvider, NoVerdict};
 use crate::document::{Document, VariantInfo};
 use crate::parser::ElmParser;
-use crate::workspace::{BranchConfig, Workspace};
+use crate::workspace::{BranchConfig, GlobalSymbol, Workspace};
 
 // Custom commands
 const CMD_MOVE_FUNCTION: &str = "elm.moveFunction";
@@ -47,6 +48,58 @@ pub struct ElmLanguageServer {
     diagnostics_provider: RwLock<DiagnosticsProvider>,
 }
 
+/// The edits of a rename, which write its new name in every file
+struct RenameEdits<'n> {
+    new_name: &'n str,
+    changes: HashMap<Url, Vec<TextEdit>>,
+    /// Where the name is declared, which a search for its uses may find too
+    declarations: Vec<(Url, Range)>,
+}
+
+impl<'n> RenameEdits<'n> {
+    fn to(new_name: &'n str) -> Self {
+        Self {
+            new_name,
+            changes: HashMap::new(),
+            declarations: Vec::new(),
+        }
+    }
+
+    fn declaration(&mut self, uri: &Url, range: Range) {
+        self.reference(uri, range);
+        self.declarations.push((uri.clone(), range));
+    }
+
+    fn reference(&mut self, uri: &Url, range: Range) {
+        let declared = |(file, at): &(Url, Range)| *at == range && file == uri;
+        if self.declarations.iter().any(declared) {
+            return;
+        }
+        let edit = TextEdit {
+            range,
+            new_text: self.new_name.to_string(),
+        };
+        // A file has many edits, and only the first of them needs a URL of its own
+        match self.changes.get_mut(uri) {
+            Some(edits) => edits.push(edit),
+            None => {
+                self.changes.insert(uri.clone(), vec![edit]);
+            }
+        }
+    }
+
+    fn into_workspace_edit(self) -> Option<WorkspaceEdit> {
+        if self.changes.is_empty() {
+            return None;
+        }
+        tracing::info!("Rename affects {} files", self.changes.len());
+        Some(WorkspaceEdit {
+            changes: Some(self.changes),
+            ..Default::default()
+        })
+    }
+}
+
 impl ElmLanguageServer {
     pub fn new(client: Client) -> Self {
         Self {
@@ -65,28 +118,48 @@ impl ElmLanguageServer {
     /// holds only as long as a notification is done when its handler returns.
     fn on_change(&self, uri: Url, text: String, version: i32) {
         tracing::info!("on_change: uri={}", uri);
-        let doc = Document::new(uri.clone(), text.clone(), version);
-
-        if let Some(tree) = self.parser.parse(&text) {
-            let symbols = self.parser.extract_symbols(&tree, &text);
-            let mut doc = doc;
-            doc.symbols = symbols;
-            self.documents.insert(uri.clone(), doc);
-
-            // Update workspace index
-            if let Ok(mut ws) = self.workspace.write() {
-                if let Some(workspace) = ws.as_mut() {
-                    workspace.update_file(&uri, &text);
-                }
+        let indexed = self
+            .workspace
+            .write()
+            .ok()
+            .and_then(|mut ws| Some(ws.as_mut()?.open_file(&uri, &text)));
+        let document = match indexed {
+            Some(Some(indexed)) => Document::new(uri, indexed.text, indexed.symbols, version),
+            // Without an index, or with nothing in it that came of this text
+            _ => {
+                let symbols = self
+                    .parser
+                    .parse(&text)
+                    .map(|tree| self.parser.extract_symbols(&tree, &text))
+                    .unwrap_or_default();
+                Document::new(uri, Arc::from(text), Arc::new(symbols), version)
             }
-        } else {
-            tracing::warn!("Failed to parse document");
-            self.documents.insert(uri.clone(), doc);
-        }
+        };
+        self.documents.insert(document.uri.clone(), document);
 
         // No diagnostics are published here. They come from the Elm compiler,
         // which can take seconds, and every tool call opens its document
         // first. Clients ask for them with the elm.getDiagnostics command.
+    }
+
+    /// The text of an open document
+    fn text_of(&self, uri: &Url) -> Option<Arc<str>> {
+        self.documents.get(uri).map(|doc| Arc::clone(&doc.text))
+    }
+
+    /// The syntax tree and the text of an open document. The tree is the one
+    /// that the index has of this text, where it has one.
+    fn tree_of(&self, uri: &Url) -> Option<(tree_sitter::Tree, Arc<str>)> {
+        let text = self.text_of(uri)?;
+        let kept = self.workspace.read().ok().and_then(|ws| {
+            let checker = &ws.as_ref()?.type_checker;
+            let source = checker.shared_source(uri.as_str())?;
+            (**source == *text)
+                .then(|| checker.get_tree(uri.as_str()).cloned())
+                .flatten()
+        });
+        let tree = kept.or_else(|| self.parser.parse(&text))?;
+        Some((tree, text))
     }
 
     /// Refuse a request that starts from a file which waits for its module
@@ -162,6 +235,20 @@ impl ElmLanguageServer {
         }
 
         None
+    }
+
+    /// The definition that `word`, as the file at `uri` writes it with what
+    /// is before its dots, means there
+    fn definition_of_word<'w>(
+        workspace: &'w Workspace,
+        uri: &Url,
+        word: &str,
+    ) -> Option<&'w GlobalSymbol> {
+        let (qualifier, name) = match word.rsplit_once('.') {
+            Some((qualifier, name)) => (Some(qualifier), name),
+            None => (None, word),
+        };
+        workspace.find_definition_from(uri, qualifier, name)
     }
 
     fn extract_word_from_line(&self, line: &str, col: usize) -> Option<String> {
@@ -248,7 +335,7 @@ impl ElmLanguageServer {
         position: Position,
     ) -> Option<(String, VariantInfo, usize, usize, Vec<String>)> {
         if let Some(doc) = self.documents.get(uri) {
-            for symbol in &doc.symbols {
+            for symbol in doc.symbols.iter() {
                 if symbol.kind == SymbolKind::ENUM {
                     for (idx, variant) in symbol.variants.iter().enumerate() {
                         if variant.range.start.line == position.line
@@ -276,7 +363,7 @@ impl ElmLanguageServer {
     /// Returns (symbol_name, definition_range) if found
     fn get_type_at_position(&self, uri: &Url, position: Position) -> Option<(String, Range)> {
         if let Some(doc) = self.documents.get(uri) {
-            for symbol in &doc.symbols {
+            for symbol in doc.symbols.iter() {
                 // ENUM = custom type, STRUCT = type alias
                 if symbol.kind == SymbolKind::ENUM || symbol.kind == SymbolKind::STRUCT {
                     // Check if position is on the type name (definition_range)
@@ -298,7 +385,7 @@ impl ElmLanguageServer {
     /// Returns (symbol_name, definition_range) if found
     fn get_function_at_position(&self, uri: &Url, position: Position) -> Option<(String, Range)> {
         if let Some(doc) = self.documents.get(uri) {
-            for symbol in &doc.symbols {
+            for symbol in doc.symbols.iter() {
                 if symbol.kind == SymbolKind::FUNCTION {
                     // Check if position is on the function name (definition_range)
                     if let Some(def_range) = symbol.definition_range {
@@ -409,8 +496,7 @@ impl ElmLanguageServer {
             }
         }
 
-        let mut changes: std::collections::HashMap<Url, Vec<TextEdit>> =
-            std::collections::HashMap::new();
+        let mut edits = RenameEdits::to(new_name);
 
         // Get cross-file references from workspace
         if let Ok(ws) = self.workspace.read() {
@@ -420,63 +506,26 @@ impl ElmLanguageServer {
                     .get_symbols(name)
                     .into_iter()
                     .find(|s| {
-                        &s.definition_uri == uri && !s.definition_uri.path().contains("/Evergreen/")
+                        *s.definition_uri == *uri
+                            && !s.definition_uri.path().contains("/Evergreen/")
                     })
                     .or_else(|| {
-                        workspace
-                            .find_definition(name)
+                        Self::definition_of_word(workspace, uri, name)
                             .filter(|s| !s.definition_uri.path().contains("/Evergreen/"))
                     });
 
-                // Track ranges we've already added to avoid duplicates
-                let mut seen_ranges: std::collections::HashSet<(String, u32, u32, u32, u32)> =
-                    std::collections::HashSet::new();
-
                 if let Some(symbol) = definition {
-                    let key = (
-                        symbol.definition_uri.to_string(),
-                        symbol.definition_range.start.line,
-                        symbol.definition_range.start.character,
-                        symbol.definition_range.end.line,
-                        symbol.definition_range.end.character,
-                    );
-                    seen_ranges.insert(key);
-                    changes
-                        .entry(symbol.definition_uri.clone())
-                        .or_default()
-                        .push(TextEdit {
-                            range: symbol.definition_range,
-                            new_text: new_name.to_string(),
-                        });
+                    edits.declaration(&symbol.definition_uri, symbol.definition_range);
 
                     // For types with same-named constructors (e.g., `type EventId = EventId Int`),
                     // also add the constructor definition to the changes
                     if symbol.kind == SymbolKind::ENUM {
-                        if let Some(module) = workspace.get_module(&symbol.module_name) {
-                            if let Some(elm_symbol) = module.symbols.iter().find(|s| s.name == name)
-                            {
-                                for variant in &elm_symbol.variants {
-                                    if variant.name == name {
-                                        let key = (
-                                            symbol.definition_uri.to_string(),
-                                            variant.range.start.line,
-                                            variant.range.start.character,
-                                            variant.range.end.line,
-                                            variant.range.end.character,
-                                        );
-                                        if !seen_ranges.contains(&key) {
-                                            seen_ranges.insert(key);
-                                            changes
-                                                .entry(symbol.definition_uri.clone())
-                                                .or_default()
-                                                .push(TextEdit {
-                                                    range: variant.range,
-                                                    new_text: new_name.to_string(),
-                                                });
-                                        }
-                                    }
-                                }
-                            }
+                        let variants = workspace
+                            .get_module(&symbol.module_name)
+                            .and_then(|module| module.symbols.iter().find(|s| s.name == name))
+                            .map_or(&[][..], |declared| &declared.variants);
+                        for variant in variants.iter().filter(|variant| variant.name == name) {
+                            edits.declaration(&symbol.definition_uri, variant.range);
                         }
                     }
 
@@ -501,61 +550,29 @@ impl ElmLanguageServer {
                                 }
                             }
                         }
-                        // Skip if we already have an edit for this exact range
-                        let key = (
-                            r.uri.to_string(),
-                            r.range.start.line,
-                            r.range.start.character,
-                            r.range.end.line,
-                            r.range.end.character,
-                        );
-                        if seen_ranges.contains(&key) {
-                            continue;
-                        }
-                        seen_ranges.insert(key);
-                        changes.entry(r.uri).or_default().push(TextEdit {
-                            range: r.range,
-                            new_text: new_name.to_string(),
-                        });
+                        edits.reference(&r.uri, r.range);
                     }
                 }
             }
         }
 
         // Fallback to local rename if no workspace refs
-        if changes.is_empty() {
+        if edits.changes.is_empty() {
             if let Some(doc) = self.documents.get(uri) {
                 if let Some(symbol) = doc.symbols.iter().find(|s| s.name == name) {
                     // Use definition_range (just the name) instead of range (full body)
                     let def_range = symbol.definition_range.unwrap_or(symbol.range);
-                    let mut edits = vec![TextEdit {
-                        range: def_range,
-                        new_text: new_name.to_string(),
-                    }];
+                    edits.declaration(uri, def_range);
                     for range in &symbol.references {
-                        edits.push(TextEdit {
-                            range: *range,
-                            new_text: new_name.to_string(),
-                        });
+                        edits.reference(uri, *range);
                     }
-                    changes.insert(uri.clone(), edits);
                 }
             }
         }
 
-        if !changes.is_empty() {
-            tracing::info!("Rename affects {} files", changes.len());
-            return Ok(Some(WorkspaceEdit {
-                changes: Some(changes),
-                ..Default::default()
-            }));
-        }
-
-        Ok(None)
+        Ok(edits.into_workspace_edit())
     }
 
-    /// Rename a variant using its definition range directly
-    /// Variants are not indexed as top-level symbols, so we need this specialized function
     /// Rename the variant `variant_name` of the custom type `type_name`
     /// declared in `uri`. A use of a variant of that name that another module
     /// declares stays as it is: in a file that does not import the declaring
@@ -575,26 +592,8 @@ impl ElmLanguageServer {
             new_name,
             variant_definition_range
         );
-        let mut changes: std::collections::HashMap<Url, Vec<TextEdit>> =
-            std::collections::HashMap::new();
-
-        // Track ranges we've already added to avoid duplicates
-        let mut seen_ranges: std::collections::HashSet<(String, u32, u32, u32, u32)> =
-            std::collections::HashSet::new();
-
-        // Add the definition edit using the provided range
-        let def_key = (
-            uri.to_string(),
-            variant_definition_range.start.line,
-            variant_definition_range.start.character,
-            variant_definition_range.end.line,
-            variant_definition_range.end.character,
-        );
-        seen_ranges.insert(def_key);
-        changes.entry(uri.clone()).or_default().push(TextEdit {
-            range: variant_definition_range,
-            new_text: new_name.to_string(),
-        });
+        let mut edits = RenameEdits::to(new_name);
+        edits.declaration(uri, variant_definition_range);
 
         // Get all references from workspace
         if let Ok(ws) = self.workspace.read() {
@@ -614,35 +613,12 @@ impl ElmLanguageServer {
                     if r.uri.path().contains("/Evergreen/") {
                         continue;
                     }
-                    // Skip if we already have an edit for this exact range
-                    let key = (
-                        r.uri.to_string(),
-                        r.range.start.line,
-                        r.range.start.character,
-                        r.range.end.line,
-                        r.range.end.character,
-                    );
-                    if seen_ranges.contains(&key) {
-                        continue;
-                    }
-                    seen_ranges.insert(key);
-                    changes.entry(r.uri).or_default().push(TextEdit {
-                        range: r.range,
-                        new_text: new_name.to_string(),
-                    });
+                    edits.reference(&r.uri, r.range);
                 }
             }
         }
 
-        if !changes.is_empty() {
-            tracing::info!("Variant rename affects {} files", changes.len());
-            return Ok(Some(WorkspaceEdit {
-                changes: Some(changes),
-                ..Default::default()
-            }));
-        }
-
-        Ok(None)
+        Ok(edits.into_workspace_edit())
     }
 
     /// Find a node at a specific point in the tree
@@ -897,7 +873,7 @@ impl LanguageServer for ElmLanguageServer {
         if let Some(word) = self.get_word_at_position(uri, position) {
             if let Ok(ws) = self.workspace.read() {
                 if let Some(workspace) = ws.as_ref() {
-                    if let Some(symbol) = workspace.find_definition(&word) {
+                    if let Some(symbol) = Self::definition_of_word(workspace, uri, &word) {
                         return Ok(Some(Hover {
                             contents: HoverContents::Markup(MarkupContent {
                                 kind: MarkupKind::Markdown,
@@ -926,11 +902,7 @@ impl LanguageServer for ElmLanguageServer {
         self.refuse_a_waiting_file(uri)?;
 
         // Get document content for type-aware lookups
-        let content = if let Some(doc) = self.documents.get(uri) {
-            doc.text.clone()
-        } else {
-            String::new()
-        };
+        let content = self.text_of(uri).unwrap_or_default();
 
         // First, check if we're on a field access expression (record.field)
         // This needs special handling to go to the field definition in the type alias
@@ -1053,7 +1025,7 @@ impl LanguageServer for ElmLanguageServer {
                             {
                                 tracing::info!("Found definition in {}", symbol.module_name);
                                 return Ok(Some(GotoDefinitionResponse::Scalar(Location {
-                                    uri: symbol.definition_uri.clone(),
+                                    uri: Url::clone(&symbol.definition_uri),
                                     range: symbol.definition_range,
                                 })));
                             }
@@ -1072,11 +1044,7 @@ impl LanguageServer for ElmLanguageServer {
         self.refuse_a_waiting_file(uri)?;
 
         // Get file content for type-aware field finding
-        let content = if let Some(doc) = self.documents.get(uri) {
-            doc.text.clone()
-        } else {
-            String::new()
-        };
+        let content = self.text_of(uri).unwrap_or_default();
 
         // A name that the file binds within a declaration: its uses lie there
         let local = self
@@ -1148,7 +1116,7 @@ impl LanguageServer for ElmLanguageServer {
                 let locations: Vec<Location> = refs
                     .into_iter()
                     .map(|r| Location {
-                        uri: r.uri,
+                        uri: Url::clone(&r.uri),
                         range: r.range,
                     })
                     .collect();
@@ -1189,7 +1157,7 @@ impl LanguageServer for ElmLanguageServer {
                         let locations: Vec<Location> = refs
                             .into_iter()
                             .map(|r| Location {
-                                uri: r.uri,
+                                uri: Url::clone(&r.uri),
                                 range: r.range,
                             })
                             .collect();
@@ -1271,10 +1239,10 @@ impl LanguageServer for ElmLanguageServer {
                                 tags: None,
                                 deprecated: None,
                                 location: Location {
-                                    uri: sym.definition_uri.clone(),
+                                    uri: Url::clone(&sym.definition_uri),
                                     range: sym.definition_range,
                                 },
-                                container_name: Some(sym.module_name.clone()),
+                                container_name: Some(sym.module_name.to_string()),
                             });
                         }
                     }
@@ -1317,7 +1285,7 @@ impl LanguageServer for ElmLanguageServer {
                         SymbolKind::ENUM_MEMBER => CompletionItemKind::ENUM_MEMBER,
                         _ => CompletionItemKind::TEXT,
                     }),
-                    detail: s.signature.clone(),
+                    detail: s.signature.as_deref().map(str::to_string),
                     ..Default::default()
                 });
             }
@@ -1342,7 +1310,7 @@ impl LanguageServer for ElmLanguageServer {
                                     SymbolKind::ENUM => CompletionItemKind::ENUM,
                                     _ => CompletionItemKind::TEXT,
                                 }),
-                                detail: sym.signature.clone(),
+                                detail: sym.signature.as_deref().map(str::to_string),
                                 label_details: Some(CompletionItemLabelDetails {
                                     detail: Some(format!(" ({})", sym.module_name)),
                                     description: None,
@@ -1476,28 +1444,14 @@ impl LanguageServer for ElmLanguageServer {
                             )));
                         }
 
-                        let mut changes: std::collections::HashMap<Url, Vec<TextEdit>> =
-                            std::collections::HashMap::new();
-
                         // The references hold the uses of the variable that a record pattern
                         // binds as well
-                        for r in refs {
-                            changes.entry(r.uri).or_default().push(TextEdit {
-                                range: r.range,
-                                new_text: new_name.clone(),
-                            });
+                        let mut edits = RenameEdits::to(&new_name);
+                        for r in &refs {
+                            edits.reference(&r.uri, r.range);
                         }
-
-                        if !changes.is_empty() {
-                            tracing::info!(
-                                "Field rename affects {} files, {} edits",
-                                changes.len(),
-                                changes.values().map(|v| v.len()).sum::<usize>()
-                            );
-                            return Ok(Some(WorkspaceEdit {
-                                changes: Some(changes),
-                                ..Default::default()
-                            }));
+                        if let Some(edit) = edits.into_workspace_edit() {
+                            return Ok(Some(edit));
                         }
                     }
                 }
@@ -1578,7 +1532,7 @@ impl LanguageServer for ElmLanguageServer {
         let actions: Vec<CodeActionOrCommand> = fixes
             .into_iter()
             .map(|(fix, kind)| {
-                let changes = std::collections::HashMap::from([(uri.clone(), vec![fix.edit])]);
+                let changes = HashMap::from([(uri.clone(), vec![fix.edit])]);
                 CodeActionOrCommand::CodeAction(CodeAction {
                     title: fix.title,
                     kind: Some(kind),
@@ -1823,19 +1777,17 @@ impl LanguageServer for ElmLanguageServer {
                         self.forget_file(&uri);
                     }
                 }
-                for path in &changes.changed {
-                    let read = std::fs::read_to_string(path);
-                    if let (Ok(uri), Ok(text)) = (Url::from_file_path(path), &read) {
-                        self.on_change(uri, text.clone(), 0);
-                    }
-                    if let Ok(mut ws) = self.workspace.write() {
-                        if let Some(workspace) = ws.as_mut() {
-                            match read {
-                                Ok(_) => workspace.mark_read(path),
-                                Err(e) => workspace.mark_unreadable(path, e.to_string()),
-                            }
-                        }
-                    }
+                let changed = changes.changed.len();
+                let read = match self.workspace.write() {
+                    Ok(mut ws) => ws
+                        .as_mut()
+                        .map(|workspace| workspace.read_again(changes.changed))
+                        .unwrap_or_default(),
+                    Err(_) => return not_synced("The index is unavailable".to_string()),
+                };
+                for (uri, indexed) in read {
+                    let document = Document::new(uri.clone(), indexed.text, indexed.symbols, 0);
+                    self.documents.insert(uri, document);
                 }
 
                 // A file the index could not read is a file a refactoring would pass over
@@ -1847,7 +1799,7 @@ impl LanguageServer for ElmLanguageServer {
                     Some(problem) => not_synced(problem),
                     None => Ok(Some(serde_json::json!({
                         "synced": true,
-                        "changed": changes.changed.len(),
+                        "changed": changed,
                         "deleted": changes.deleted.len()
                     }))),
                 }
@@ -2375,7 +2327,7 @@ impl LanguageServer for ElmLanguageServer {
                             "oldName": local.old_name,
                             "newName": new_name,
                             "symbolKind": "local",
-                            "changes": edits_to_json(&std::collections::HashMap::from([(uri, edits)]))
+                            "changes": edits_to_json(&HashMap::from([(uri, edits)]))
                         }),
                         Err(reason) => serde_json::json!({
                             "success": false,
@@ -2907,14 +2859,9 @@ impl LanguageServer for ElmLanguageServer {
                     tower_lsp::jsonrpc::Error::invalid_params(format!("Invalid URI: {}", e))
                 })?;
 
-                let Some(text) = self.documents.get(&uri).map(|doc| doc.text.clone()) else {
+                let Some((tree, text)) = self.tree_of(&uri) else {
                     return Ok(Some(
                         serde_json::json!({ "error": format!("{} is not open", uri) }),
-                    ));
-                };
-                let Some(tree) = self.parser.parse(&text) else {
-                    return Ok(Some(
-                        serde_json::json!({ "error": format!("Cannot parse {}", uri) }),
                     ));
                 };
                 let ws = self
@@ -2950,12 +2897,8 @@ impl LanguageServer for ElmLanguageServer {
                     tower_lsp::jsonrpc::Error::invalid_params(format!("Invalid URI: {}", e))
                 })?;
 
-                let tree = self
-                    .documents
-                    .get(&uri)
-                    .and_then(|doc| self.parser.parse(&doc.text));
-                Ok(Some(match tree {
-                    Some(tree) => {
+                Ok(Some(match self.tree_of(&uri) {
+                    Some((tree, _)) => {
                         serde_json::json!({ "ranges": self.parser.unread_ranges(&tree) })
                     }
                     None => serde_json::json!({ "error": format!("{} is not open", uri) }),
@@ -2982,13 +2925,10 @@ impl LanguageServer for ElmLanguageServer {
                 let type_name: Option<String> =
                     serde_json::from_value(argument(3)).map_err(read)?;
 
-                Ok(Some(match self.documents.get(&uri) {
-                    Some(doc) => match self.parser.parse(&doc.text) {
-                        Some(tree) => serde_json::json!({
-                            "declarations": crate::locate::declarations(&tree, &doc.text, &name, &kinds, type_name.as_deref())
-                        }),
-                        None => serde_json::json!({ "error": format!("Cannot parse {}", uri) }),
-                    },
+                Ok(Some(match self.tree_of(&uri) {
+                    Some((tree, text)) => serde_json::json!({
+                        "declarations": crate::locate::declarations(&tree, &text, &name, &kinds, type_name.as_deref())
+                    }),
                     None => serde_json::json!({ "error": format!("{} is not open", uri) }),
                 }))
             }
@@ -3008,8 +2948,7 @@ impl LanguageServer for ElmLanguageServer {
                     line: serde_json::from_value(argument(1)).map_err(read)?,
                     character: serde_json::from_value(argument(2)).map_err(read)?,
                 };
-                let text = self.documents.get(&uri).map(|doc| doc.text.clone());
-                Ok(Some(match text {
+                Ok(Some(match self.text_of(&uri) {
                     Some(text) => serde_json::json!({
                         "kind": self.get_symbol_kind_at_position(&uri, position, &text)
                     }),
@@ -3045,16 +2984,15 @@ impl LanguageServer for ElmLanguageServer {
         {
             Ok(mut child) => {
                 // Get current content from our document cache or read from file
-                let content = if let Some(doc) = self.documents.get(uri) {
-                    doc.text.clone()
-                } else {
-                    match std::fs::read_to_string(&file_path) {
-                        Ok(c) => c,
+                let content = match self.text_of(uri) {
+                    Some(text) => text,
+                    None => match std::fs::read_to_string(&file_path) {
+                        Ok(text) => Arc::from(text),
                         Err(e) => {
                             tracing::error!("Could not read file: {}", e);
                             return Ok(None);
                         }
-                    }
+                    },
                 };
 
                 // Write content to stdin
@@ -3095,17 +3033,16 @@ impl LanguageServer for ElmLanguageServer {
         };
 
         // Get current content to compute line count
-        let current_content = if let Some(doc) = self.documents.get(uri) {
-            doc.text.clone()
-        } else {
-            match std::fs::read_to_string(&file_path) {
-                Ok(c) => c,
+        let current_content = match self.text_of(uri) {
+            Some(text) => text,
+            None => match std::fs::read_to_string(&file_path) {
+                Ok(text) => Arc::from(text),
                 Err(_) => return Ok(None),
-            }
+            },
         };
 
         // If content is the same, no edits needed
-        if formatted == current_content {
+        if *formatted == *current_content {
             return Ok(Some(vec![]));
         }
 
@@ -3131,6 +3068,6 @@ impl LanguageServer for ElmLanguageServer {
 
 /// The changes of a workspace edit as the commands give them: each file's
 /// URI with its edits
-fn edits_to_json(changes: &std::collections::HashMap<Url, Vec<TextEdit>>) -> serde_json::Value {
+fn edits_to_json(changes: &HashMap<Url, Vec<TextEdit>>) -> serde_json::Value {
     serde_json::to_value(changes).unwrap_or_default()
 }

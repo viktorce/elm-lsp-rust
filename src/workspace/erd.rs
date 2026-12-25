@@ -219,7 +219,7 @@ impl Workspace {
         if let Some(fields) = self.erd_fields(symbol) {
             walk.entities.push(ErdEntity {
                 name: symbol.name.clone(),
-                module: symbol.module_name.clone(),
+                module: symbol.module_name.to_string(),
                 fields: fields.clone(),
             });
             for (field_name, field_type_str) in &fields {
