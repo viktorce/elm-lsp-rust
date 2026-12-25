@@ -20,11 +20,12 @@
 //! rename refuses rather than guess.
 
 use std::borrow::Cow;
-use std::cell::{Cell, OnceCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex, OnceLock, Weak};
 
 use tower_lsp::lsp_types::{Position, Range, Url};
 use tree_sitter::{Node, Tree};
@@ -43,6 +44,16 @@ thread_local! {
     /// The work of the inference on this thread by kind, which the tests hold
     /// against the size of the project they give it
     static WORK: std::cell::RefCell<HashMap<&'static str, usize>> = Default::default();
+    /// The slots of the two fields of each test of `flatten` on this thread,
+    /// while a test records them
+    static FLATTEN_TESTS: std::cell::RefCell<Option<Vec<(u32, u32)>>> = Default::default();
+    /// The comparisons of the sort at the end of `flatten` on this thread,
+    /// while a test counts them
+    static FLATTEN_SORTS: Cell<Option<usize>> = const { Cell::new(None) };
+    /// The fields cloned on this thread
+    static FIELD_CLONES: Cell<usize> = const { Cell::new(0) };
+    /// The bound on the remembered trees of this thread, where a test sets one
+    static TEST_TREE_BOUND: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
 /// Count `amount` of the work of `kind`. Only the tests count it.
@@ -56,8 +67,8 @@ macro_rules! count_work {
 /// A module of the project as the index holds it
 pub struct SourceModule<'t> {
     pub uri: &'t str,
-    pub source: &'t str,
-    pub source_arc: Option<&'t Arc<str>>,
+    /// The index's own text, whose identity the caches key on
+    pub source: &'t Arc<str>,
     pub tree: Option<&'t Tree>,
 }
 
@@ -89,12 +100,24 @@ pub fn field_name_at<'a>(node: Node, source: &'a str) -> Option<&'a str> {
     is_field.then(|| &source[node.byte_range()])
 }
 
-/// Cached stripped signature text and module path listings of Elm package modules across calls.
-/// Keeps no `tree_sitter::Tree` in memory between calls.
+/// What the field operations on one build of the index keep between their
+/// requests: the stripped text and the module listings of the package modules,
+/// and the thread that runs the inference of its requests after the first
 #[derive(Default)]
-pub struct PackageCache {
-    files: Mutex<HashMap<PathBuf, Arc<String>>>,
+pub struct InferenceCache {
+    files: Mutex<HashMap<PathBuf, Arc<str>>>,
     dir_index: Mutex<HashMap<PathBuf, Vec<(String, PathBuf)>>>,
+    /// Whether the index has had its first field request
+    served: AtomicBool,
+    thread: InferenceThread,
+}
+
+#[cfg(test)]
+impl InferenceCache {
+    /// How many inference threads the index has started
+    pub(crate) fn threads_started(&self) -> usize {
+        self.thread.running.lock().unwrap().started
+    }
 }
 
 /// The uses of a field that removing it from its record changes
@@ -116,8 +139,8 @@ pub struct FieldRemoval {
 pub fn rename_field(
     modules: &[SourceModule],
     package_dirs: &[PathBuf],
-    cache: Option<&PackageCache>,
-    tree_cache: Option<&Mutex<TreeCache>>,
+    cache: Option<&Arc<InferenceCache>>,
+    tree_cache: Option<&Arc<Mutex<TreeCache>>>,
     uri: &str,
     at: tree_sitter::Point,
     new_name: &str,
@@ -131,7 +154,12 @@ pub fn rename_field(
         at,
         RunMode::FieldClass,
         Some(new_name),
-        |inference, node_byte| inference.plan_rename(uri, node_byte, new_name),
+        {
+            let new_name = new_name.to_string();
+            move |inference: &mut Inference, uri: &str, node_byte| {
+                inference.plan_rename(uri, node_byte, &new_name)
+            }
+        },
     )
 }
 
@@ -142,8 +170,8 @@ pub fn rename_field(
 pub fn field_references(
     modules: &[SourceModule],
     package_dirs: &[PathBuf],
-    cache: Option<&PackageCache>,
-    tree_cache: Option<&Mutex<TreeCache>>,
+    cache: Option<&Arc<InferenceCache>>,
+    tree_cache: Option<&Arc<Mutex<TreeCache>>>,
     uri: &str,
     at: tree_sitter::Point,
 ) -> Option<Result<Vec<FieldEdit>, String>> {
@@ -156,7 +184,7 @@ pub fn field_references(
         at,
         RunMode::FieldClass,
         None,
-        |inference, node_byte| inference.plan_references(uri, node_byte),
+        |inference: &mut Inference, uri: &str, node_byte| inference.plan_references(uri, node_byte),
     )
 }
 
@@ -166,8 +194,8 @@ pub fn field_references(
 pub fn field_definition(
     modules: &[SourceModule],
     package_dirs: &[PathBuf],
-    cache: Option<&PackageCache>,
-    tree_cache: Option<&Mutex<TreeCache>>,
+    cache: Option<&Arc<InferenceCache>>,
+    tree_cache: Option<&Arc<Mutex<TreeCache>>>,
     uri: &str,
     at: tree_sitter::Point,
 ) -> Option<FieldEdit> {
@@ -180,7 +208,7 @@ pub fn field_definition(
         at,
         RunMode::Definition,
         None,
-        |inference, node_byte| inference.declaration_of(uri, node_byte),
+        |inference: &mut Inference, uri: &str, node_byte| inference.declaration_of(uri, node_byte),
     )?
     .ok()
 }
@@ -191,8 +219,8 @@ pub fn field_definition(
 pub fn remove_field(
     modules: &[SourceModule],
     package_dirs: &[PathBuf],
-    cache: Option<&PackageCache>,
-    tree_cache: Option<&Mutex<TreeCache>>,
+    cache: Option<&Arc<InferenceCache>>,
+    tree_cache: Option<&Arc<Mutex<TreeCache>>>,
     uri: &str,
     at: tree_sitter::Point,
 ) -> Option<Result<FieldRemoval, String>> {
@@ -205,7 +233,7 @@ pub fn remove_field(
         at,
         RunMode::Removal,
         None,
-        |inference, node_byte| inference.plan_removal(uri, node_byte),
+        |inference: &mut Inference, uri: &str, node_byte| inference.plan_removal(uri, node_byte),
     )
 }
 
@@ -221,36 +249,40 @@ enum RunMode {
 }
 
 /// Infer the records of the project for the field at `at`, and hand the
-/// inference with the byte offset of the field's identifier to `plan`.
+/// inference with the module and the byte offset of the field's identifier to
+/// `plan`. The first request of an index runs on a thread of its own, as it
+/// remembers nothing for the requests after: a server that the command line
+/// starts for one call then costs no more than one without the memo, and keeps
+/// no stack after it. The requests after run on the index's inference thread.
+/// Each build of the index has a cache of its own, so a rebuild, which can
+/// change every text, starts again from a first request.
 #[allow(clippy::too_many_arguments)]
-fn infer_field<T: Send>(
+fn infer_field<T: Send + 'static>(
     modules: &[SourceModule],
     package_dirs: &[PathBuf],
-    cache: Option<&PackageCache>,
-    tree_cache: Option<&Mutex<TreeCache>>,
+    cache: Option<&Arc<InferenceCache>>,
+    tree_cache: Option<&Arc<Mutex<TreeCache>>>,
     uri: &str,
     at: tree_sitter::Point,
     mode: RunMode,
     rename_to: Option<&str>,
-    plan: impl FnOnce(&mut Inference, usize) -> Result<T, String> + Send,
+    plan: impl FnOnce(&mut Inference, &str, usize) -> Result<T, String> + Send + 'static,
 ) -> Option<Result<T, String>> {
     let start_idx = modules.iter().position(|m| m.uri == uri)?;
     let start_module = &modules[start_idx];
     let (field, node_byte) = {
         let cached = if start_module.tree.is_none() {
-            start_module
-                .source_arc
-                .and_then(|arc| tree_cache?.lock().ok()?.get(start_module.uri, arc))
+            tree_cache.and_then(|tc| tc.lock().ok()?.get(start_module.uri, start_module.source))
         } else {
             None
         };
         let owned = if start_module.tree.is_none() && cached.is_none() {
             let parsed = Arc::new(ElmParser::new().parse(start_module.source)?);
-            if let (Some(tc), Some(arc)) = (tree_cache, start_module.source_arc) {
+            if let Some(tc) = tree_cache {
                 if let Ok(mut guard) = tc.lock() {
                     guard.insert(
                         start_module.uri.to_string(),
-                        Arc::clone(arc),
+                        Arc::clone(start_module.source),
                         Arc::clone(&parsed),
                     );
                 }
@@ -269,24 +301,239 @@ fn infer_field<T: Send>(
             node.start_byte(),
         )
     };
-    // Deep expressions and types recurse deeply, so the work gets a stack of its own
-    let result = std::thread::scope(|scope| {
-        std::thread::Builder::new()
-            .stack_size(256 * 1024 * 1024)
-            .spawn_scoped(scope, || {
-                let store = LazyStore::new(modules, package_dirs, cache, tree_cache);
-                let mut inference = Inference::new(&store, &field, rename_to);
-                inference.run_scoped(uri, node_byte, mode);
-                plan(&mut inference, node_byte)
-            })
-            .map(|handle| handle.join())
+    // The work runs on the inference thread, so it takes its inputs along
+    let owned: Vec<OwnedModule> = modules.iter().map(OwnedModule::new).collect();
+    let package_dirs = package_dirs.to_vec();
+    let thread = cache
+        .filter(|cache| cache.served.swap(true, Ordering::Relaxed))
+        .map(|cache| &cache.thread);
+    let (cache, tree_cache) = (cache.cloned(), tree_cache.cloned());
+    let (uri, rename_to, target) = (
+        uri.to_string(),
+        rename_to.map(str::to_string),
+        field.clone(),
+    );
+    let result = on_thread(thread, move || {
+        // Between requests no module holds a memo, so the memo can be
+        // trimmed: before the work, of the modules that the index no longer
+        // has with the same text, and after it, to its bounds
+        if remembers() {
+            forget_modules_not_in(&owned);
+        }
+        let answer = {
+            let owned = owned;
+            let modules: Vec<SourceModule> = owned.iter().map(OwnedModule::borrow).collect();
+            let store = LazyStore::new(
+                &modules,
+                &package_dirs,
+                cache.as_deref(),
+                tree_cache.as_deref(),
+            );
+            let mut inference = Inference::new(&store, &target, rename_to.as_deref());
+            inference.run_scoped(&uri, node_byte, mode);
+            let answer = plan(&mut inference, &uri, node_byte);
+            note_stack_low(inference.stack_low);
+            answer
+        };
+        // A request past the bound keeps nothing while the thread waits for
+        // the next one, and the trees kept are counted again
+        if remembers() {
+            trim_module_memo();
+        }
+        answer
     });
-    Some(match result {
-        Ok(Ok(plan)) => plan,
-        _ => Err(format!(
+    Some(result.unwrap_or_else(|| {
+        Err(format!(
             "The server could not tell the records of the field `{field}`: the type inference failed"
-        )),
-    })
+        ))
+    }))
+}
+
+/// A module of the project that the inference thread owns for one request
+struct OwnedModule {
+    uri: String,
+    source: Arc<str>,
+}
+
+impl OwnedModule {
+    fn new(module: &SourceModule) -> Self {
+        OwnedModule {
+            uri: module.uri.to_string(),
+            source: Arc::clone(module.source),
+        }
+    }
+
+    fn borrow(&self) -> SourceModule<'_> {
+        SourceModule {
+            uri: &self.uri,
+            source: &self.source,
+            tree: None,
+        }
+    }
+}
+
+/// Deep expressions and types recurse deeply, so the inference gets a stack
+/// of its own. Only the pages it touches take memory. It is larger than the
+/// 256 MiB that the inference had before `note_stack`, which makes each
+/// recursive frame larger.
+const INFERENCE_STACK_BYTES: usize = 320 * 1024 * 1024;
+
+/// The stack that the inference thread may keep touched after a request.
+/// The pages of a stack stay with its thread once touched, so a thread that
+/// served a request deeper than this gives way to a new one. 8 MiB is the
+/// stack of a main thread on Linux and macOS: the deepest request on the
+/// codebases measured touched under 0.5 MiB, so only an expression that an
+/// ordinary thread could not run makes the thread give way.
+const STACK_KEPT_BYTES: usize = 8 * 1024 * 1024;
+
+/// A job of an inference thread. It runs the work of a request, catching its
+/// panic, and gives whether it panicked and what sends the answer, which the
+/// thread calls once it has decided whether to give way.
+type InferenceJob = Box<dyn FnOnce() -> (bool, Box<dyn FnOnce() + Send>) + Send>;
+
+/// The jobs of the inference thread that runs now, with the number of that
+/// thread, and how many threads were started
+#[derive(Default)]
+struct Jobs {
+    thread: Option<(usize, mpsc::Sender<InferenceJob>)>,
+    started: usize,
+}
+
+/// The thread that runs the inference of an index's requests after the
+/// first, so that what it remembers of the modules in `MODULE_MEMO` serves
+/// the requests after. It is started on the first job sent to it, and again
+/// after it gave way to a new one, and it ends once the cache that owns it is
+/// dropped and the jobs sent to it ran.
+#[derive(Default)]
+struct InferenceThread {
+    running: Arc<Mutex<Jobs>>,
+}
+
+impl InferenceThread {
+    /// Send `job` to the thread, which starts where it is not running.
+    /// `Err` gives back the job where the thread could not take it.
+    fn send(&self, job: InferenceJob) -> Result<(), InferenceJob> {
+        let Ok(mut running) = self.running.lock() else {
+            return Err(job);
+        };
+        if running.thread.is_none() {
+            self.start(&mut running);
+        }
+        let Some((_, jobs)) = running.thread.as_ref() else {
+            return Err(job);
+        };
+        jobs.send(job).map_err(|mpsc::SendError(job)| {
+            running.thread = None;
+            job
+        })
+    }
+
+    /// Start a thread that runs the jobs sent to it, one after the other.
+    /// After a job that panics or goes deeper into its stack than
+    /// `STACK_KEPT_BYTES`, it gives way: it still runs the jobs sent to it
+    /// already, and ends once its queue is dropped and drained.
+    fn start(&self, running: &mut Jobs) {
+        let number = running.started;
+        let (jobs, queue) = mpsc::channel::<InferenceJob>();
+        // The thread holds its jobs' queue weakly, so that it ends once the
+        // cache that owns the queue is dropped, as on a rebuild of the index
+        let weak = Arc::downgrade(&self.running);
+        let spawned = std::thread::Builder::new()
+            .name("field-inference".into())
+            .stack_size(INFERENCE_STACK_BYTES)
+            .spawn(move || {
+                REMEMBERS.with(|remembers| remembers.set(true));
+                let top = stack_address();
+                // The thread ends once the jobs sent before it gave way ran
+                for job in queue {
+                    let (panicked, send_answer) = job();
+                    // A request that panics fails alone, and the thread gives
+                    // way, with its memo and the stack that the request took
+                    let deep = top.saturating_sub(STACK_LOW.with(Cell::get)) > STACK_KEPT_BYTES;
+                    if panicked || deep {
+                        give_way(&weak, number);
+                    }
+                    // The next request goes to the thread after, if any
+                    send_answer();
+                }
+            });
+        if spawned.is_ok() {
+            running.started += 1;
+            running.thread = Some((number, jobs));
+        }
+    }
+}
+
+/// Let the inference thread `number` end, so that the next job starts a new
+/// one. The jobs already sent to it still run on it, with its memo, while
+/// the jobs sent after go to the new one: two threads can then run at once,
+/// each with a memo of its own.
+fn give_way(running: &Weak<Mutex<Jobs>>, number: usize) {
+    let Some(jobs) = running.upgrade() else {
+        return;
+    };
+    let Ok(mut running) = jobs.lock() else {
+        return;
+    };
+    if running.thread.as_ref().is_some_and(|(n, _)| *n == number) {
+        running.thread = None;
+    }
+}
+
+thread_local! {
+    /// Whether this thread is an inference thread, whose memo serves the
+    /// requests after
+    static REMEMBERS: Cell<bool> = const { Cell::new(false) };
+    /// The lowest address of the stack that the inference of this thread
+    /// reached. It is not reset between jobs: once it passes the bound, the
+    /// thread has given way.
+    static STACK_LOW: Cell<usize> = const { Cell::new(usize::MAX) };
+}
+
+/// The address of the stack where it is called. Stacks grow down.
+#[inline(always)]
+fn stack_address() -> usize {
+    let here = 0u8;
+    std::ptr::addr_of!(here) as usize
+}
+
+/// Note `low` as an address of the stack that the inference reached
+fn note_stack_low(low: usize) {
+    STACK_LOW.with(|lowest| lowest.set(lowest.get().min(low)));
+}
+
+/// Run `work` on `thread` and wait for its answer, `None` where it panicked.
+/// Where `thread` is `None` or cannot start, the work gets a thread of its own.
+fn on_thread<T: Send + 'static>(
+    thread: Option<&InferenceThread>,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let (reply, answer) = mpsc::channel();
+    let job: InferenceJob = Box::new(move || {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).ok();
+        let panicked = result.is_none();
+        (
+            panicked,
+            Box::new(move || {
+                let _ = reply.send(result);
+            }),
+        )
+    });
+    let job = match thread {
+        Some(thread) => match thread.send(job) {
+            Ok(()) => return answer.recv().ok().flatten(),
+            Err(job) => job,
+        },
+        None => job,
+    };
+    let (_, send_answer) = std::thread::Builder::new()
+        .stack_size(INFERENCE_STACK_BYTES)
+        .spawn(job)
+        .ok()?
+        .join()
+        .ok()?;
+    send_answer();
+    answer.recv().ok().flatten()
 }
 
 // ---------------------------------------------------------------------------
@@ -337,11 +584,26 @@ struct RecordTy {
     has_vars: bool,
 }
 
-#[derive(Clone, Debug)]
+#[cfg_attr(not(test), derive(Clone))]
+#[derive(Debug)]
 struct Field {
     name: Name,
     ty: Ty,
     slot: u32,
+}
+
+/// The tests count the fields cloned, to hold those of `flatten` against the
+/// full scan's
+#[cfg(test)]
+impl Clone for Field {
+    fn clone(&self) -> Self {
+        FIELD_CLONES.with(|clones| clones.set(clones.get() + 1));
+        Field {
+            name: Rc::clone(&self.name),
+            ty: self.ty.clone(),
+            slot: self.slot,
+        }
+    }
 }
 
 impl Ty {
@@ -542,14 +804,83 @@ fn tuple(elems: Vec<Ty>) -> Ty {
     Ty::Tuple(Rc::new(TupleTy { elems, has_vars }))
 }
 
+/// A record of `fields` already sorted by name, which `flatten` and
+/// `unify_records` rely on
 fn record_sorted(fields: Vec<Field>, row: Option<Ty>) -> Ty {
-    let has_vars =
-        row.as_ref().is_some_and(Ty::has_vars) || fields.iter().any(|f| f.ty.has_vars());
+    #[cfg(any(test, debug_assertions))]
+    assert!(fields.windows(2).all(|w| w[0].name <= w[1].name));
+    let has_vars = row.as_ref().is_some_and(Ty::has_vars) || fields.iter().any(|f| f.ty.has_vars());
     Ty::Record(Rc::new(RecordTy {
         fields,
         row,
         has_vars,
     }))
+}
+
+/// Whether two fields have one name: the test of `flatten`, whose pairs of
+/// fields a test can record
+fn same_name(a: &Field, b: &Field) -> bool {
+    #[cfg(test)]
+    FLATTEN_TESTS.with(|tests| {
+        if let Some(tests) = tests.borrow_mut().as_mut() {
+            tests.push((a.slot, b.slot));
+        }
+    });
+    a.name == b.name
+}
+
+/// Adds to `fields` each field of `row` (the fields of a record, sorted by name)
+/// whose name no field of `fields` has: in `{ base | name : T }` the field of
+/// the extension wins over one of the base. The fields added, and their order,
+/// are those of the full scan, which compares each field of the row with the
+/// fields of `fields` in order, up to one of its name, and pushes the field if
+/// none has it. So the fields gathered, before `flatten` sorts them, are the
+/// full scan's, and so is the sort.
+///
+/// It is the full scan until the row adds a field. After that, the fields the
+/// row added are after the fields gathered before it, in the row's order, by
+/// name, with no name twice, so a name among them can only be the last one's.
+/// Each field is then compared with the fields gathered before the row, in
+/// order, up to one of its name, and if none has it with the last field added.
+/// The full scan compares it with the same fields gathered, in the same order,
+/// and then with each field added up to the last. So each test is one that the
+/// full scan makes too, of the same two names, whatever a test costs, and the
+/// fields cloned and pushed are the same. What is not the full scan's is the
+/// loop's own work, which this does not bound: each field that the row adds
+/// takes the slices again, a constant number of instructions, while a run of
+/// fields that the row does not add is scanned with them taken once.
+fn add_row(fields: &mut Vec<Field>, row: &[Field]) {
+    let had = fields.len();
+    let Some(first) = row
+        .iter()
+        .position(|field| !fields.iter().any(|f| same_name(f, field)))
+    else {
+        return;
+    };
+    fields.push(row[first].clone());
+    let mut last = &row[first];
+    let mut rest = &row[first + 1..];
+    while !rest.is_empty() {
+        // A run of fields that the row does not add, scanned with the fields
+        // gathered before the row borrowed once
+        let gathered = &fields[..had];
+        let Some(next) = rest.iter().position(|field| {
+            !gathered.iter().any(|f| same_name(f, field)) && !same_name(last, field)
+        }) else {
+            break;
+        };
+        fields.push(rest[next].clone());
+        last = &rest[next];
+        rest = &rest[next + 1..];
+    }
+}
+
+/// The order of the fields that `flatten` gathers, whose comparisons a test
+/// can count
+fn by_name(a: &Field, b: &Field) -> std::cmp::Ordering {
+    #[cfg(test)]
+    FLATTEN_SORTS.with(|sorts| sorts.set(sorts.get().map(|n| n + 1)));
+    a.name.cmp(&b.name)
 }
 
 fn record(mut fields: Vec<Field>, row: Option<Ty>) -> Ty {
@@ -704,12 +1035,14 @@ impl<'a> DeclCtx<'a> {
     }
 }
 
-/// Temporary syntax tree for either a pre-parsed full file, a single declaration
-/// slice, or a declaration slice reparsed after a synthetic module header.
+/// Syntax tree for either a pre-parsed full file, a single declaration slice,
+/// or a declaration slice reparsed after a synthetic module header. The trees
+/// of slices may outlive the request in `MODULE_MEMO`.
+#[derive(Clone)]
 pub(crate) enum DeclTree {
     Shared(Arc<Tree>),
     Owned(Tree),
-    Prefixed(Tree, String),
+    Prefixed(Tree, Rc<str>),
 }
 
 impl DeclTree {
@@ -734,7 +1067,7 @@ impl DeclTree {
                 prefix_lines: 0,
             },
             DeclTree::Prefixed(_, prefixed) => DeclCtx {
-                source: prefixed.as_str(),
+                source: prefixed,
                 byte_offset: span.start_byte,
                 line_offset: span.start_line,
                 col_offset: span.start_col,
@@ -836,6 +1169,7 @@ pub(crate) fn parse_decl_span(
     expected_kinds: &[&str],
 ) -> Option<(DeclTree, bool)> {
     let slice = full_source.get(span.start_byte..span.end_byte)?;
+    count_work!("declaration parse", 1);
     let tree = ElmParser::new().parse(slice)?;
     if is_clean_slice_root(tree.root_node(), false, expected_kinds) {
         return Some((DeclTree::Owned(tree), true));
@@ -843,12 +1177,12 @@ pub(crate) fn parse_decl_span(
     let prefixed = format!("{SLICE_PREFIX}{slice}");
     if let Some(ptree) = ElmParser::new().parse(&prefixed) {
         if is_clean_slice_root(ptree.root_node(), true, expected_kinds) {
-            return Some((DeclTree::Prefixed(ptree, prefixed), true));
+            return Some((DeclTree::Prefixed(ptree, prefixed.into()), true));
         }
         if first_decl_node(ptree.root_node(), true)
             .is_some_and(|n| !n.is_error() && expected_kinds.contains(&n.kind()))
         {
-            return Some((DeclTree::Prefixed(ptree, prefixed), false));
+            return Some((DeclTree::Prefixed(ptree, prefixed.into()), false));
         }
     }
     Some((DeclTree::Owned(tree), false))
@@ -861,12 +1195,18 @@ pub(crate) fn parse_decl_span(
 /// of such characters alone.
 struct Words<'t> {
     source: &'t str,
+    /// The places of the words, which hold for the text as long as it is the
+    /// same text, and so outlive the request in `MODULE_MEMO`
+    index: Rc<WordIndex>,
+}
+
+struct WordIndex {
     /// The words of the whole text, sorted, each once
     all: Vec<Span>,
-    /// The top-level declarations, in the order of the text
-    declarations: Vec<DeclEntry>,
+    /// The body of the module, whose declarations are in the order of the text
+    body: Rc<ModuleBody>,
     /// Each word of each declaration with the place of the declaration in
-    /// `declarations`, sorted, each pair once
+    /// `body.entries`, sorted, each pair once
     by_word: Vec<(Span, u32)>,
 }
 
@@ -877,8 +1217,8 @@ struct Span {
     end: u32,
 }
 
-impl<'t> Words<'t> {
-    fn read(source: &'t str, declarations: Vec<DeclEntry>) -> Self {
+impl WordIndex {
+    fn read(source: &str, body: Rc<ModuleBody>) -> Self {
         // The whole text, and the declarations, which make up most of it
         count_work!("text read", 2 * source.len());
         // Sorted as words, which compares faster than places in the text,
@@ -890,7 +1230,8 @@ impl<'t> Words<'t> {
                 end: (start + word.len()) as u32,
             }
         };
-        let mut by_word: Vec<(&str, u32)> = declarations
+        let mut by_word: Vec<(&str, u32)> = body
+            .entries
             .iter()
             .enumerate()
             .flat_map(|(index, entry)| {
@@ -907,39 +1248,38 @@ impl<'t> Words<'t> {
         all.sort_unstable();
         all.dedup();
         let all = all.into_iter().map(span).collect();
-        Words {
-            source,
-            all,
-            declarations,
-            by_word,
-        }
+        WordIndex { all, body, by_word }
     }
+}
 
+impl<'t> Words<'t> {
     fn word(&self, at: Span) -> &'t str {
         &self.source[at.start as usize..at.end as usize]
     }
 
     fn has(&self, word: &str) -> bool {
         count_work!("word lookup", 1);
-        self.all
+        self.index
+            .all
             .binary_search_by(|at| self.word(*at).cmp(word))
             .is_ok()
     }
 
     /// The words of the whole text, sorted, each once
     fn all(&self) -> impl Iterator<Item = &'t str> + '_ {
-        self.all.iter().map(|at| self.word(*at))
+        self.index.all.iter().map(|at| self.word(*at))
     }
 
     /// The declarations that spell the word, in the order of the text
     fn declarations_spelling(&self, word: &str) -> Vec<DeclEntry> {
-        let first = self
+        let index = &self.index;
+        let first = index
             .by_word
             .partition_point(|(at, _)| self.word(*at) < word);
-        self.by_word[first..]
+        index.by_word[first..]
             .iter()
             .take_while(|(at, _)| self.word(*at) == word)
-            .map(|&(_, index)| self.declarations[index as usize].clone())
+            .map(|&(_, at)| index.body.entries[at as usize].clone())
             .collect()
     }
 }
@@ -971,13 +1311,8 @@ fn words(text: &str) -> impl Iterator<Item = &str> {
 }
 
 enum ModuleSource<'t> {
-    Project {
-        source: &'t str,
-        source_arc: Option<&'t Arc<str>>,
-    },
-    Package {
-        idx: usize,
-    },
+    Project { source: &'t Arc<str> },
+    Package { idx: usize },
 }
 
 struct ModuleHeader {
@@ -995,14 +1330,18 @@ struct Module<'t> {
     store: &'t LazyStore<'t>,
     /// Module exposing list and imports, populated without tree-sitter for project modules
     /// and lazily on first access for package modules.
-    header: OnceCell<ModuleHeader>,
+    header: OnceCell<Rc<ModuleHeader>>,
     /// Lazily populated top-level declaration spans (no retained syntax trees)
-    body: OnceCell<ModuleBody>,
+    body: OnceCell<Rc<ModuleBody>>,
     /// The words of the text, gathered once the text has been read for
     /// names often enough
     words: OnceCell<Words<'t>>,
     /// How many times the text has been read for a name
     reads: Cell<u32>,
+    /// What the inference thread remembers of the module's text from earlier
+    /// requests, `None` on a thread that remembers nothing or for a package
+    /// text that no cache keeps
+    memo: OnceCell<Option<Rc<RefCell<ModuleMemo>>>>,
 }
 
 pub(crate) fn text<'s>(node: Node, source: &'s str) -> &'s str {
@@ -1352,30 +1691,42 @@ fn header_from_scanned(scanned: crate::elm_scan::ScannedHeader) -> (Name, Module
 
 impl<'t> Module<'t> {
     /// Construct a project module from its fast-scanned header without parsing its body.
-    fn project(
-        uri: &'t str,
-        source: &'t str,
-        source_arc: Option<&'t Arc<str>>,
-        store: &'t LazyStore<'t>,
-    ) -> Option<Self> {
-        let (name, header) = if let Some(scanned) = scan_elm_header(source) {
-            header_from_scanned(scanned)
-        } else {
-            let tree = ElmParser::new().parse(source)?;
-            read_header_from_root(tree.root_node(), source)?
+    fn project(uri: &'t str, source: &'t Arc<str>, store: &'t LazyStore<'t>) -> Option<Self> {
+        let memo = remembers()
+            .then(|| module_memo(ModuleKey::Project(uri.to_string()), Arc::clone(source)));
+        let remembered = memo.as_ref().and_then(|memo| {
+            let memo = memo.borrow();
+            Some((memo.name.clone()?, memo.header.clone()?))
+        });
+        let (name, header) = match remembered {
+            Some(remembered) => remembered,
+            None => {
+                let (name, header) = if let Some(scanned) = scan_elm_header(source) {
+                    header_from_scanned(scanned)
+                } else {
+                    let tree = ElmParser::new().parse(source)?;
+                    read_header_from_root(tree.root_node(), source)?
+                };
+                let header = Rc::new(header);
+                if let Some(memo) = &memo {
+                    let mut memo = memo.borrow_mut();
+                    memo.name = Some(name.clone());
+                    memo.header = Some(Rc::clone(&header));
+                }
+                (name, header)
+            }
         };
-        let header_cell = OnceCell::new();
-        let _ = header_cell.set(header);
         Some(Module {
             name,
             uri: Some(uri),
             package: None,
-            source_kind: ModuleSource::Project { source, source_arc },
+            source_kind: ModuleSource::Project { source },
             store,
-            header: header_cell,
+            header: OnceCell::from(header),
             body: OnceCell::new(),
             words: OnceCell::new(),
             reads: Cell::new(0),
+            memo: OnceCell::from(memo),
         })
     }
 
@@ -1391,13 +1742,80 @@ impl<'t> Module<'t> {
             body: OnceCell::new(),
             words: OnceCell::new(),
             reads: Cell::new(0),
+            memo: OnceCell::new(),
         }
+    }
+
+    /// What the inference thread remembers of the module's text. A project
+    /// module finds it as it is made, a package module once its text is read.
+    fn memo(&self) -> Option<&RefCell<ModuleMemo>> {
+        self.memo
+            .get_or_init(|| {
+                // `Module::project` sets the cell, so only a package gets here
+                let ModuleSource::Package { idx } = self.source_kind else {
+                    return None;
+                };
+                let (key, source) = remembers().then(|| self.store.package_memo_key(idx))??;
+                Some(module_memo(key, source))
+            })
+            .as_deref()
+    }
+
+    /// The value of `slot` in the memo of the module, built now and kept
+    /// there if it is not yet. No borrow of the memo is held while `build`
+    /// runs, so that it can look up other values of it.
+    fn remembered<V: Clone>(
+        &self,
+        slot: impl Fn(&mut ModuleMemo) -> &mut Option<V>,
+        build: impl FnOnce() -> V,
+    ) -> V {
+        let Some(memo) = self.memo() else {
+            return build();
+        };
+        if let Some(value) = slot(&mut memo.borrow_mut()).clone() {
+            return value;
+        }
+        let value = build();
+        *slot(&mut memo.borrow_mut()) = Some(value.clone());
+        value
+    }
+
+    /// `parse_decl_span` of a declaration of the module, which the memo of
+    /// the module keeps for the requests after
+    fn parse_decl(
+        &self,
+        span: DeclSpan,
+        expected_kinds: &'static [&'static str],
+    ) -> Option<(DeclTree, bool)> {
+        let Some(memo) = self.memo() else {
+            return parse_decl_span(self.source(), span, expected_kinds);
+        };
+        let key = (span.start_byte, span.end_byte, expected_kinds);
+        if let Some(parsed) = memo.borrow().decl_trees.get(&key) {
+            return Some(parsed.clone());
+        }
+        let parsed = parse_decl_span(self.source(), span, expected_kinds)?;
+        // Past the budget a tree serves this request alone, so that a request
+        // that parses much does not hold every tree until it ends
+        let cost = tree_memory(&parsed.0);
+        let fits = TREE_MEMORY.with(|kept| {
+            let total = kept.get().saturating_add(cost);
+            let fits = total <= tree_memory_bound();
+            if fits {
+                kept.set(total);
+            }
+            fits
+        });
+        if fits {
+            memo.borrow_mut().decl_trees.insert(key, parsed.clone());
+        }
+        Some(parsed)
     }
 
     #[inline]
     fn source_arc(&self) -> Option<&'t Arc<str>> {
         match self.source_kind {
-            ModuleSource::Project { source_arc, .. } => source_arc,
+            ModuleSource::Project { source } => Some(source),
             ModuleSource::Package { .. } => None,
         }
     }
@@ -1405,7 +1823,7 @@ impl<'t> Module<'t> {
     #[inline]
     fn source(&self) -> &'t str {
         match self.source_kind {
-            ModuleSource::Project { source, .. } => source,
+            ModuleSource::Project { source } => source,
             ModuleSource::Package { idx } => self
                 .store
                 .package_source(idx)
@@ -1415,19 +1833,24 @@ impl<'t> Module<'t> {
 
     fn header(&self) -> &ModuleHeader {
         self.header.get_or_init(|| {
-            let source = self.source();
-            if let Some(scanned) = scan_elm_header(source) {
-                return header_from_scanned(scanned).1;
-            }
-            if let Some(tree) = ElmParser::new().parse(source) {
-                if let Some((_, header)) = read_header_from_root(tree.root_node(), source) {
-                    return header;
-                }
-            }
-            ModuleHeader {
-                exposing: Exposing::Some(Exposed::default()),
-                imports: default_imports(),
-            }
+            self.remembered(
+                |memo| &mut memo.header,
+                || {
+                    let source = self.source();
+                    if let Some(scanned) = scan_elm_header(source) {
+                        return Rc::new(header_from_scanned(scanned).1);
+                    }
+                    if let Some(tree) = ElmParser::new().parse(source) {
+                        if let Some((_, header)) = read_header_from_root(tree.root_node(), source) {
+                            return Rc::new(header);
+                        }
+                    }
+                    Rc::new(ModuleHeader {
+                        exposing: Exposing::Some(Exposed::default()),
+                        imports: default_imports(),
+                    })
+                },
+            )
         })
     }
 
@@ -1442,7 +1865,8 @@ impl<'t> Module<'t> {
     }
 
     /// The words of the module's text, once it has been read for names
-    /// `READS_BEFORE_WORDS` times, for a name that is a word
+    /// `READS_BEFORE_WORDS` times or its memo holds them, for a name that is
+    /// a word
     fn words_for(&self, name: &str) -> Option<&Words<'t>> {
         if !is_word(name) {
             return None;
@@ -1450,7 +1874,10 @@ impl<'t> Module<'t> {
         if let Some(words) = self.words.get() {
             return Some(words);
         }
-        if self.reads.get() < READS_BEFORE_WORDS {
+        let remembered = self
+            .memo()
+            .is_some_and(|memo| memo.borrow().words.is_some());
+        if !remembered && self.reads.get() < READS_BEFORE_WORDS {
             self.reads.set(self.reads.get() + 1);
             return None;
         }
@@ -1459,8 +1886,13 @@ impl<'t> Module<'t> {
 
     /// The words of the module's text, gathered now if they were not yet
     fn words_now(&self) -> &Words<'t> {
-        self.words
-            .get_or_init(|| Words::read(self.source(), self.body().entries.clone()))
+        self.words.get_or_init(|| Words {
+            source: self.source(),
+            index: self.remembered(
+                |memo| &mut memo.words,
+                || Rc::new(WordIndex::read(self.source(), Rc::clone(self.body()))),
+            ),
+        })
     }
 
     /// Whether the module's text spells `name` as a word of its own (for
@@ -1505,8 +1937,13 @@ impl<'t> Module<'t> {
         }
     }
 
-    fn body(&self) -> &ModuleBody {
-        self.body.get_or_init(|| build_module_body(self.source()))
+    fn body(&self) -> &Rc<ModuleBody> {
+        self.body.get_or_init(|| {
+            self.remembered(
+                |memo| &mut memo.body,
+                || Rc::new(build_module_body(self.source())),
+            )
+        })
     }
 
     /// Whether the module declares an alias of a closed record by this name.
@@ -1813,12 +2250,13 @@ impl Import {
 // Lazy source storage for project and package modules (zero retained Trees)
 
 /// Holds lazy stripped source text for Elm packages and references to project
-/// sources. No `tree_sitter::Tree` is retained across declarations.
+/// sources. It keeps no `tree_sitter::Tree` across declarations; the trees
+/// that outlive a request are the module memo's (`MODULE_MEMO`).
 struct LazyStore<'a> {
     project: &'a [SourceModule<'a>],
     package_entries: Vec<(usize, Name, PathBuf)>,
-    package_sources: Vec<OnceCell<Option<Arc<String>>>>,
-    cache: Option<&'a PackageCache>,
+    package_sources: Vec<OnceCell<Option<Arc<str>>>>,
+    cache: Option<&'a InferenceCache>,
     tree_cache: Option<&'a Mutex<TreeCache>>,
 }
 
@@ -1826,7 +2264,7 @@ impl<'a> LazyStore<'a> {
     fn new(
         project: &'a [SourceModule<'a>],
         package_dirs: &[PathBuf],
-        cache: Option<&'a PackageCache>,
+        cache: Option<&'a InferenceCache>,
         tree_cache: Option<&'a Mutex<TreeCache>>,
     ) -> Self {
         let mut package_entries = Vec::new();
@@ -1888,7 +2326,7 @@ impl<'a> LazyStore<'a> {
                     return Some(entry);
                 }
                 let raw = std::fs::read_to_string(path).ok()?;
-                let stripped = Arc::new(strip_annotated_package_bodies(&raw));
+                let stripped: Arc<str> = Arc::from(strip_annotated_package_bodies(&raw));
                 if let Some(c) = self.cache {
                     if let Ok(mut guard) = c.files.lock() {
                         guard.insert(path.clone(), Arc::clone(&stripped));
@@ -1897,8 +2335,212 @@ impl<'a> LazyStore<'a> {
                 Some(stripped)
             })
             .as_deref()
-            .map(String::as_str)
     }
+
+    /// The key and the identity of the text of a package module, for
+    /// `MODULE_MEMO`. Only the inference thread asks, whose requests always
+    /// have the package cache of the index, which keeps that text from one
+    /// request to the next.
+    fn package_memo_key(&self, idx: usize) -> Option<(ModuleKey, Arc<str>)> {
+        self.package_source(idx)?;
+        let text = self.package_sources[idx].get()?.as_ref()?;
+        Some((
+            ModuleKey::Package(self.package_entries[idx].2.clone()),
+            Arc::clone(text),
+        ))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// What the inference thread remembers of the modules between requests
+
+/// The memory that the memo of a module, its header, its declarations and
+/// its words, takes per byte of the module's text: 2.4 to 8.9 bytes on seven
+/// projects, so the estimate takes the top of that
+const MODULE_MEMO_BYTES_PER_TEXT_BYTE: usize = 9;
+
+/// The memory that the memo of a module takes per declaration of its body,
+/// beyond its text: about 240 bytes, which a module of tiny declarations
+/// (`x = 1`) takes in all, 14 to 27 bytes per byte of its text against the
+/// 0.7 to 5.9 of the modules of real and generated projects
+const MODULE_MEMO_BYTES_PER_DECLARATION: usize = 256;
+
+/// The memory that a remembered declaration tree takes per node: 98 to 125
+/// bytes on nine projects, so the estimate takes the top of that
+const TREE_BYTES_PER_NODE: usize = 125;
+
+/// The memory, as estimated from the text, that the memos of the modules may
+/// take before they are dropped as a whole. The memos of the largest codebase
+/// measured, about 8 MiB of text, fit three times over, and a server keeps
+/// no more than a quarter of a GiB for them.
+const MEMO_MAX_MODULE_MEMORY: usize = 256 * 1024 * 1024;
+
+/// The memory, as estimated from the nodes, that the remembered declaration
+/// trees may take. Past it a tree serves the request that parsed it alone.
+/// Beyond this much the speed that a byte buys falls on the largest project
+/// measured.
+const MEMO_MAX_TREE_MEMORY: usize = 32 * 1024 * 1024;
+
+/// The bound on the remembered trees of this thread. A test can set a smaller
+/// one, so that a project past it stays small.
+fn tree_memory_bound() -> usize {
+    #[cfg(test)]
+    if let Some(bound) = TEST_TREE_BOUND.with(Cell::get) {
+        return bound;
+    }
+    MEMO_MAX_TREE_MEMORY
+}
+
+/// The estimated memory of a declaration tree, and of the text it was
+/// parsed from where it holds a copy
+fn tree_memory(tree: &DeclTree) -> usize {
+    let text = match tree {
+        DeclTree::Prefixed(_, prefixed) => prefixed.len(),
+        DeclTree::Shared(_) | DeclTree::Owned(_) => 0,
+    };
+    tree.root_node()
+        .descendant_count()
+        .saturating_mul(TREE_BYTES_PER_NODE)
+        .saturating_add(text)
+}
+
+/// The module that a memo is of: a module of the project by its uri, one of a
+/// package by its path
+#[derive(Hash, PartialEq, Eq)]
+enum ModuleKey {
+    Project(String),
+    Package(PathBuf),
+}
+
+/// What is read from a module's text alone, and so holds as long as the text
+/// does. Nothing here depends on the field asked about or on the inference.
+#[derive(Default)]
+struct ModuleMemo {
+    name: Option<Name>,
+    header: Option<Rc<ModuleHeader>>,
+    body: Option<Rc<ModuleBody>>,
+    words: Option<Rc<WordIndex>>,
+    /// `parse_decl_span` of each declaration span and kinds asked for
+    decl_trees: HashMap<(usize, usize, &'static [&'static str]), (DeclTree, bool)>,
+}
+
+impl ModuleMemo {
+    /// The estimated memory of the declaration trees of the memo
+    fn tree_memory(&self) -> usize {
+        self.decl_trees
+            .values()
+            .map(|(tree, _)| tree_memory(tree))
+            .fold(0, usize::saturating_add)
+    }
+}
+
+struct MemoEntry {
+    /// The text the memo was made from. The memo holds for the module only
+    /// as long as its text is that same allocation, which the entry keeps
+    /// alive, so that its address cannot be given to another text.
+    source: Arc<str>,
+    memo: Rc<RefCell<ModuleMemo>>,
+}
+
+thread_local! {
+    /// The memo of each module on this thread. On an inference thread it
+    /// serves the requests after, until the thread gives way.
+    static MODULE_MEMO: RefCell<HashMap<ModuleKey, MemoEntry>> = Default::default();
+    /// The estimated memory of the declaration trees of all memos
+    static TREE_MEMORY: Cell<usize> = const { Cell::new(0) };
+}
+
+/// The memo of the module `key` for the text `source`, a new one where the
+/// one remembered was made from another text
+fn module_memo(key: ModuleKey, source: Arc<str>) -> Rc<RefCell<ModuleMemo>> {
+    MODULE_MEMO.with(|memos| {
+        let mut memos = memos.borrow_mut();
+        if let Some(entry) = memos.get(&key) {
+            if Arc::ptr_eq(&entry.source, &source) {
+                return Rc::clone(&entry.memo);
+            }
+        }
+        // The memo of the module's former text goes, and its trees with it.
+        // Their memory counts until the end of the request, as a bound.
+        let memo = Rc::new(RefCell::new(ModuleMemo::default()));
+        memos.insert(
+            key,
+            MemoEntry {
+                source,
+                memo: Rc::clone(&memo),
+            },
+        );
+        memo
+    })
+}
+
+/// Before a request: drop the memo of every module of the project that is
+/// not among the request's modules with the same text, whoever else still
+/// holds its old text, and the memo of every package module whose text only
+/// the memo holds. Then hold the memo to its bounds.
+fn forget_modules_not_in(modules: &[OwnedModule]) {
+    if MODULE_MEMO.with(|memos| memos.borrow().is_empty()) {
+        return;
+    }
+    let live: HashMap<&str, &Arc<str>> = modules
+        .iter()
+        .map(|module| (module.uri.as_str(), &module.source))
+        .collect();
+    MODULE_MEMO.with(|memos| {
+        memos.borrow_mut().retain(|key, entry| match key {
+            // A memo is read again where its text is not the request's, so
+            // dropping it here changes no answer: it frees the old text and
+            // memo at once, before the request reads the new text
+            ModuleKey::Project(uri) => live
+                .get(uri.as_str())
+                .is_some_and(|text| Arc::ptr_eq(text, &entry.source)),
+            // The package cache of the index holds the texts it read
+            ModuleKey::Package(_) => Arc::strong_count(&entry.source) > 1,
+        })
+    });
+    trim_module_memo();
+}
+
+/// The estimated memory of the memo of a module, from its text and the
+/// declarations of its body
+fn module_memo_memory(entry: &MemoEntry) -> usize {
+    let declarations = entry
+        .memo
+        .borrow()
+        .body
+        .as_ref()
+        .map_or(0, |body| body.entries.len());
+    let text = entry
+        .source
+        .len()
+        .saturating_mul(MODULE_MEMO_BYTES_PER_TEXT_BYTE);
+    text.saturating_add(declarations.saturating_mul(MODULE_MEMO_BYTES_PER_DECLARATION))
+}
+
+/// Drop the memos as a whole where they grew past their bound, and count the
+/// trees they keep. Runs between requests, when no module holds a memo.
+fn trim_module_memo() {
+    MODULE_MEMO.with(|memos| {
+        let mut memos = memos.borrow_mut();
+        let memory = memos
+            .values()
+            .map(module_memo_memory)
+            .fold(0, usize::saturating_add);
+        if memory > MEMO_MAX_MODULE_MEMORY {
+            memos.clear();
+        }
+        let trees = memos
+            .values()
+            .map(|entry| entry.memo.borrow().tree_memory())
+            .fold(0, usize::saturating_add);
+        TREE_MEMORY.with(|kept| kept.set(trees));
+    });
+}
+
+/// Whether this thread is an inference thread, whose memo serves the
+/// requests after. Only such a thread makes memos.
+fn remembers() -> bool {
+    REMEMBERS.with(Cell::get)
 }
 
 // ---------------------------------------------------------------------------
@@ -2189,6 +2831,9 @@ struct Inference<'t> {
     declaration_stack: Vec<usize>,
     /// The expression or pattern that the inference is at
     current: Option<Place>,
+    /// The lowest address of the stack that the recursions of the inference
+    /// reached
+    stack_low: usize,
     occurrences: Vec<Occurrence>,
     /// Slots of the field in records that packages declare, with the record's name
     package_slots: Vec<(u32, String)>,
@@ -2230,7 +2875,7 @@ impl<'t> Inference<'t> {
             modules.push(Module::package(idx, *package, name.clone(), store));
         }
         for module in store.project {
-            if let Some(m) = Module::project(module.uri, module.source, module.source_arc, store) {
+            if let Some(m) = Module::project(module.uri, module.source, store) {
                 modules.push(m);
             }
         }
@@ -2267,6 +2912,7 @@ impl<'t> Inference<'t> {
             tainted: Vec::new(),
             declaration_stack: Vec::new(),
             current: None,
+            stack_low: usize::MAX,
             occurrences: Vec::new(),
             package_slots: Vec::new(),
             joins: Vec::new(),
@@ -2369,9 +3015,8 @@ impl<'t> Inference<'t> {
         &mut self,
         m: usize,
         span: DeclSpan,
-        expected_kinds: &[&str],
+        expected_kinds: &'static [&'static str],
     ) -> Option<DeclTree> {
-        let full = self.modules[m].source();
         if let Some(tree) = self.active_trees.get(&m) {
             if find_top_level_decl(tree.root_node(), span.start_byte).is_some_and(|n| {
                 !n.has_error()
@@ -2399,7 +3044,7 @@ impl<'t> Inference<'t> {
                 }
             }
         }
-        let parsed = parse_decl_span(full, span, expected_kinds);
+        let parsed = self.modules[m].parse_decl(span, expected_kinds);
         let is_clean = parsed.as_ref().is_some_and(|(_, clean)| *clean);
         if !is_clean {
             self.record_failed_decl(m, span);
@@ -2959,7 +3604,7 @@ impl<'t> Inference<'t> {
                 spellers.insert((def_m, Name::from(*name)), Vec::new());
             }
             for m in std::iter::once(def_m).chain(importers[def_m].iter().copied()) {
-                count_work!("word lookup", self.modules[m].words_now().all.len());
+                count_work!("word lookup", self.modules[m].words_now().index.all.len());
                 for word in self.modules[m].words_now().all() {
                     if let Some(name) = names.get(word) {
                         if let Some(list) = spellers.get_mut(&(def_m, Name::from(*name))) {
@@ -3463,6 +4108,7 @@ impl<'t> Inference<'t> {
     }
 
     fn unify_with(&mut self, a: &Ty, b: &Ty, seen: &mut UnifySeen) -> bool {
+        self.note_stack();
         count_work!("unify step", 1);
         let a = self.prune(a);
         let b = self.prune(b);
@@ -3555,6 +4201,7 @@ impl<'t> Inference<'t> {
     /// to `level`. `visited` holds shared parts walked already, in which it
     /// does not occur.
     fn occurs(&mut self, var: u32, ty: &Ty, level: u32, visited: &mut Met<()>) -> bool {
+        self.note_stack();
         if !ty.has_vars() {
             return false;
         }
@@ -3627,36 +4274,29 @@ impl<'t> Inference<'t> {
     /// The fields of a record with those of its row, and what is left of the row:
     /// `Some(var)` for an open record, `None` for a closed one.
     /// Zero-copy when `record.row` is `None` (its `fields` are already sorted).
+    ///
+    /// Each row adds its fields as the full scan would (`add_row`), with no
+    /// more tests and the same clones, so the sort at the end sorts the list
+    /// that the full scan gathers.
     fn flatten<'a>(&mut self, record: &'a RecordTy) -> (Cow<'a, [Field]>, Result<Option<u32>, ()>) {
         if record.row.is_none() {
             return (Cow::Borrowed(&record.fields), Ok(None));
         }
         let mut fields = record.fields.clone();
         let mut row = record.row.clone();
-        loop {
+        let tail = loop {
             match row.map(|r| self.prune(&r)) {
-                None => break,
-                Some(Ty::Var(v)) => {
-                    fields.sort_by(|a, b| a.name.cmp(&b.name));
-                    return (Cow::Owned(fields), Ok(Some(v)));
-                }
+                None => break Ok(None),
+                Some(Ty::Var(v)) => break Ok(Some(v)),
                 Some(Ty::Record(inner)) => {
-                    // In `{ base | name : T }` the field of the extension wins over one of the base
-                    for field in &inner.fields {
-                        if !fields.iter().any(|f| f.name == field.name) {
-                            fields.push(field.clone());
-                        }
-                    }
+                    add_row(&mut fields, &inner.fields);
                     row = inner.row.clone();
                 }
-                Some(_) => {
-                    fields.sort_by(|a, b| a.name.cmp(&b.name));
-                    return (Cow::Owned(fields), Err(()));
-                }
+                Some(_) => break Err(()),
             }
-        }
-        fields.sort_by(|a, b| a.name.cmp(&b.name));
-        (Cow::Owned(fields), Ok(None))
+        };
+        fields.sort_by(by_name);
+        (Cow::Owned(fields), tail)
     }
 
     fn unify_records(&mut self, a: &RecordTy, b: &RecordTy, seen: &mut UnifySeen) -> bool {
@@ -3787,6 +4427,7 @@ impl<'t> Inference<'t> {
         map: &HashMap<u32, Ty>,
         done: &mut Met<Option<Ty>>,
     ) -> Option<Ty> {
+        self.note_stack();
         match pruned {
             Ty::Con(c) => {
                 if !c.has_vars {
@@ -3938,6 +4579,7 @@ impl<'t> Inference<'t> {
         seen: &mut HashSet<u32>,
         visited: &mut Met<()>,
     ) {
+        self.note_stack();
         if !ty.has_vars() {
             return;
         }
@@ -4102,6 +4744,7 @@ impl<'t> Inference<'t> {
         vars: &mut TypeVars,
         owner: &Owner,
     ) -> Ty {
+        self.note_stack();
         let source = ctx.source;
         let ids = elm_ids();
         let kind_id = node.kind_id();
@@ -4669,7 +5312,16 @@ impl<'t> Inference<'t> {
         }
     }
 
+    /// Note how deep the stack is here. The recursions over trees and types
+    /// note it, so that the inference thread knows how much stack a request
+    /// touched.
+    #[inline(always)]
+    fn note_stack(&mut self) {
+        self.stack_low = self.stack_low.min(stack_address());
+    }
+
     fn infer(&mut self, m: usize, ctx: DeclCtx, node: Node) -> Ty {
+        self.note_stack();
         let outer = self.current.replace(ctx.place(m, node));
         let ty = self.infer_here(m, ctx, node);
         self.current = outer;
@@ -5108,6 +5760,7 @@ impl<'t> Inference<'t> {
     }
 
     fn bind_pattern(&mut self, m: usize, ctx: DeclCtx, node: Node, ty: &Ty) {
+        self.note_stack();
         let outer = self.current.replace(ctx.place(m, node));
         self.bind_pattern_here(m, ctx, node, ty);
         self.current = outer;
@@ -5949,7 +6602,7 @@ type alias Page msg =
     struct Project {
         _packages: tempfile::TempDir,
         package_dir: PathBuf,
-        files: Vec<(String, String, Tree)>,
+        files: Vec<(String, Arc<str>, Tree)>,
     }
 
     impl Project {
@@ -5970,7 +6623,7 @@ type alias Page msg =
                     let tree = parser.parse(source, None).unwrap();
                     (
                         format!("file:///project/src/{path}"),
-                        source.to_string(),
+                        Arc::from(*source),
                         tree,
                     )
                 })
@@ -5998,7 +6651,6 @@ type alias Page msg =
                 .map(|(uri, source, tree)| SourceModule {
                     uri,
                     source,
-                    source_arc: None,
                     tree: Some(tree),
                 })
                 .collect()
@@ -6163,6 +6815,355 @@ code : Item -> Int
 code item =
     item.code
 ";
+
+    #[test]
+    fn the_memo_of_a_module_holds_only_for_the_same_text() {
+        let key = || ModuleKey::Project("file:///project/src/M.elm".to_string());
+        let text: Arc<str> = Arc::from("module M exposing (..)\n\n\na =\n    1\n");
+        let memo = module_memo(key(), Arc::clone(&text));
+        let again = module_memo(key(), Arc::clone(&text));
+        assert!(Rc::ptr_eq(&memo, &again));
+        // An equal text in another allocation is a text the index read again
+        let copy: Arc<str> = Arc::from(&*text);
+        let fresh = module_memo(key(), copy);
+        assert!(!Rc::ptr_eq(&memo, &fresh));
+    }
+
+    /// The first request of an index runs on a thread of its own, which
+    /// makes no memo, and the requests after on the inference thread, which
+    /// keeps its memo
+    #[test]
+    fn the_first_request_of_an_index_runs_alone_and_the_next_ones_keep_their_memo() {
+        let cache = Arc::<InferenceCache>::default();
+        let item: Arc<str> = Arc::from(ITEM);
+        let references = || {
+            let files = [("Item.elm", Arc::clone(&item))];
+            remembered_answers(Some(&cache), &files, "Item.elm", "title :")
+        };
+        let first = references();
+        assert!(answered(&first), "{first}");
+        assert_eq!(cache.threads_started(), 1);
+        assert_eq!(references(), first);
+        assert_eq!(cache.threads_started(), 1);
+        // The first request of a fresh index starts no thread
+        let fresh = Arc::<InferenceCache>::default();
+        let edits = PACKAGES.with(|project| {
+            let uri = "file:///project/src/Item.elm";
+            let modules = [SourceModule {
+                uri,
+                source: &item,
+                tree: None,
+            }];
+            let packages = std::slice::from_ref(&project.package_dir);
+            let point = tree_sitter::Point::new(4, 6);
+            field_references(&modules, packages, Some(&fresh), None, uri, point)
+        });
+        let edits = edits.expect("a field at the point").unwrap();
+        assert_eq!(places(&edits), vec!["Item.elm:5:7", "Item.elm:12:10"]);
+        assert_eq!(fresh.threads_started(), 0);
+        let held = on_its_thread(&cache, || {
+            let key = ModuleKey::Project("file:///project/src/Item.elm".to_string());
+            MODULE_MEMO.with(|memos| memos.borrow().contains_key(&key))
+        });
+        assert_eq!(held, Some(true));
+        let memo_made = || {
+            let text: Arc<str> = Arc::from("module M exposing (..)\n\n\na =\n    1\n");
+            let uri = "file:///alone/M.elm";
+            let sources = [SourceModule {
+                uri,
+                source: &text,
+                tree: None,
+            }];
+            let store = LazyStore::new(&sources, &[], None, None);
+            let module = Module::project(uri, &text, &store).unwrap();
+            module.memo().is_some()
+        };
+        assert_eq!(on_thread(None, memo_made), Some(false));
+        assert_eq!(on_its_thread(&cache, memo_made), Some(true));
+        // And the same for a package module
+        let package_memo_made = {
+            let cache = Arc::clone(&cache);
+            move || {
+                PACKAGES.with(|project| {
+                    let packages = std::slice::from_ref(&project.package_dir);
+                    let store = LazyStore::new(&[], packages, Some(&cache), None);
+                    let name = store.package_entries[0].1.clone();
+                    Module::package(0, 0, name, &store).memo().is_some()
+                })
+            }
+        };
+        assert_eq!(on_thread(None, package_memo_made.clone()), Some(false));
+        assert_eq!(on_its_thread(&cache, package_memo_made), Some(true));
+    }
+
+    /// The thread that runs a request that went deep into its stack gives
+    /// way to a new one before it answers, and the stack and the memo go with
+    /// it. A request that stays above the bound keeps the thread.
+    #[test]
+    fn an_inference_thread_gives_way_after_a_request_deep_into_its_stack() {
+        let cache = warm_cache();
+        fn key() -> ModuleKey {
+            ModuleKey::Project("file:///deep/M.elm".to_string())
+        }
+        let text: Arc<str> = Arc::from("module M exposing (..)\n");
+        let held = Arc::clone(&text);
+        on_its_thread(&cache, move || {
+            module_memo(key(), held);
+        });
+        let id_and_memo = || {
+            let probe = || {
+                let memo = MODULE_MEMO.with(|memos| memos.borrow().contains_key(&key()));
+                (std::thread::current().id(), memo)
+            };
+            on_its_thread(&cache, probe).unwrap()
+        };
+        let (first, _) = id_and_memo();
+        on_its_thread(&cache, || {
+            note_stack_low(stack_address() - STACK_KEPT_BYTES / 2)
+        });
+        assert_eq!(id_and_memo(), (first, true));
+        on_its_thread(&cache, || {
+            note_stack_low(stack_address() - 2 * STACK_KEPT_BYTES)
+        });
+        let (after, memo) = id_and_memo();
+        assert_ne!(after, first);
+        assert!(!memo);
+        // Each recursion of the inference that a source can make deep notes
+        // the stack it takes, and alone goes deep in one of these shapes,
+        // which call nothing else that notes it while they are deepest. In
+        // release and debug builds of this test's source each goes at least
+        // twice as deep as the least depth at which it gave way, so that its
+        // frames could shrink by half before it stops reaching the bound, and
+        // takes at most half of `INFERENCE_STACK_BYTES`, so that they could
+        // double before it runs out of stack. A request that panics gives way
+        // too, so each answer must be the one of a thread of its own.
+        let mut thread = after;
+        for (recursion, shape) in deep_shapes() {
+            let source = Arc::from(format!("{ITEM}\n\n{shape}"));
+            let answers = item_answers(Some(&cache), &source);
+            assert!(answered(&answers), "{recursion}: not answered: {answers}");
+            assert_eq!(answers, item_answers(None, &source), "{recursion}");
+            let next = id_and_memo().0;
+            assert_ne!(next, thread, "{recursion}: the thread did not give way");
+            thread = next;
+        }
+        drop(text);
+    }
+
+    /// One source per recursion of the inference that notes its stack, deep
+    /// in that recursion alone. The types are made deep by doubling: alias
+    /// `Dk a` is `D(k-1) (D(k-1) a)`, 2^(k-1) lists deep, and expanding it
+    /// substitutes into a type half as deep.
+    fn deep_shapes() -> [(&'static str, String); 7] {
+        let parentheses =
+            |inner: &str, n: usize| format!("{}{inner}{}", "(".repeat(n), ")".repeat(n));
+        let aliases = |k: usize| {
+            let mut aliases = String::from("type alias D1 a =\n    List a\n\n\n");
+            for i in 1..k {
+                aliases += &format!("type alias D{} a =\n    D{i} (D{i} a)\n\n\n", i + 1);
+            }
+            aliases
+        };
+        // `D12 (D12 (... inner))`, `n` times: 2^11 * n lists deep
+        let d12 = aliases(12);
+        let deep = |inner: &str, n: usize| format!("{}{inner}{}", "D12 (".repeat(n), ")".repeat(n));
+        // Half as deep in a debug build, whose frames of `unify_with` are
+        // larger
+        let unified = if cfg!(debug_assertions) { 32 } else { 64 };
+        [
+            // 16,000 parentheses around a literal: `infer`
+            ("infer", format!("deep : Item -> String\ndeep item =\n    always item.title {}\n", parentheses("1", 16_000))),
+            // 32,000 parentheses around a pattern: `bind_pattern`
+            ("bind_pattern", format!("deep : Item -> String\ndeep item =\n    case item.title of\n        {} ->\n            item.title\n", parentheses("x", 32_000))),
+            // a list type 16,000 deep: `convert`
+            ("convert", format!("deep : Item -> {}String{}\ndeep item =\n    Debug.todo item.title\n", "List (".repeat(16_000), ")".repeat(16_000))),
+            // two types 2^17 deep without variables, 2^16 in a debug build,
+            // unified: `unify_with`
+            ("unify_with", format!("{d12}one : Item -> {}\none item =\n    Debug.todo item.title\n\n\ntwo : Item -> {}\ntwo item =\n    Debug.todo item.title\n\n\ndeep item =\n    always item.title [ one item, two item ]\n", deep("String", unified), deep("Int", unified))),
+            // `f` applied 64 times, the last binding a variable to a type
+            // 2^17 deep with variables: `occurs`
+            ("occurs", format!("{d12}f : a -> D12 a\nf x =\n    Debug.todo \"\"\n\n\ndeep : Item -> a -> String\ndeep item x =\n    always item.title ({}x{})\n", "f (".repeat(64), ")".repeat(64))),
+            // `D17 String`, whose expansion walks 2^16 deep: `substitute_node`
+            ("substitute_node", format!("{}deep : Item -> D17 String\ndeep item =\n    Debug.todo item.title\n", aliases(17))),
+            // a let annotation 2^17 deep, generalized: `free_vars`
+            ("free_vars", format!("{d12}deep : Item -> a -> String\ndeep item x =\n    let\n        poly : {}\n        poly =\n            poly\n    in\n    item.title\n", deep("a", 64))),
+        ]
+    }
+
+    /// The thread gives way before it sends the answer of the request that
+    /// went deep, so that the request after cannot reach it: where the answer
+    /// went first, the next request could be queued on the thread that is
+    /// about to end, and run there without the memo it kept
+    #[test]
+    fn a_deep_request_is_answered_after_its_thread_gave_way() {
+        let cache = warm_cache();
+        let running = Arc::clone(&cache.thread.running);
+        let (reply, answer) = mpsc::channel();
+        let job: InferenceJob = Box::new(move || {
+            note_stack_low(stack_address() - 2 * STACK_KEPT_BYTES);
+            let send_answer = move || {
+                let _ = reply.send(running.lock().unwrap().thread.is_none());
+            };
+            (false, Box::new(send_answer) as Box<dyn FnOnce() + Send>)
+        });
+        assert!(cache.thread.send(job).is_ok());
+        assert!(
+            answer.recv().unwrap(),
+            "answered before the thread gave way"
+        );
+    }
+
+    /// A request queued behind a deep one runs on the thread that gave way,
+    /// and where it goes deep too, the thread gives way again, which leaves
+    /// the thread started after it to the requests after
+    #[test]
+    fn a_thread_that_gave_way_leaves_the_thread_after_it_running() {
+        let cache = warm_cache();
+        let runs_on = || on_its_thread(&cache, || std::thread::current().id()).unwrap();
+        let first = runs_on();
+        // A deep job that waits for `go` before it ends, and answers on which
+        // thread it ran
+        let deep_job = || {
+            let (go, wait) = mpsc::channel::<()>();
+            let (reply, answer) = mpsc::channel();
+            let job: InferenceJob = Box::new(move || {
+                wait.recv().unwrap();
+                note_stack_low(stack_address() - 2 * STACK_KEPT_BYTES);
+                let id = std::thread::current().id();
+                (
+                    false,
+                    Box::new(move || reply.send(id).unwrap()) as Box<dyn FnOnce() + Send>,
+                )
+            });
+            (job, go, answer)
+        };
+        let (job, go, answer) = deep_job();
+        let (queued, go_queued, queued_answer) = deep_job();
+        assert!(cache.thread.send(job).is_ok());
+        assert!(cache.thread.send(queued).is_ok());
+        go.send(()).unwrap();
+        assert_eq!(answer.recv().unwrap(), first);
+        let gave_way = cache.thread.running.lock().unwrap().thread.is_none();
+        assert!(gave_way, "the deep request's thread did not give way");
+        let after = runs_on();
+        assert_ne!(after, first);
+        go_queued.send(()).unwrap();
+        assert_eq!(queued_answer.recv().unwrap(), first);
+        assert_eq!(
+            runs_on(),
+            after,
+            "the queued request ended the thread after"
+        );
+    }
+
+    /// A deep request is answered where its thread cannot give way: where the
+    /// cache that owns the thread was dropped while the request ran, as on a
+    /// rebuild of the index, and where the thread's lock was poisoned
+    #[test]
+    fn a_deep_request_is_answered_where_its_thread_cannot_give_way() {
+        for case in ["dropped", "poisoned"] {
+            let cache = warm_cache();
+            let (go, wait) = mpsc::channel::<()>();
+            let (reply, answer) = mpsc::channel();
+            let job: InferenceJob = Box::new(move || {
+                wait.recv().unwrap();
+                note_stack_low(stack_address() - 2 * STACK_KEPT_BYTES);
+                (
+                    false,
+                    Box::new(move || reply.send(()).unwrap()) as Box<dyn FnOnce() + Send>,
+                )
+            });
+            assert!(cache.thread.send(job).is_ok());
+            if case == "dropped" {
+                drop(cache);
+            } else {
+                let running = Arc::clone(&cache.thread.running);
+                let _ = std::thread::spawn(move || {
+                    let _held = running.lock().unwrap();
+                    panic!("poison the jobs of the inference thread");
+                })
+                .join();
+            }
+            go.send(()).unwrap();
+            assert!(answer.recv().is_ok(), "{case}: not answered");
+        }
+    }
+
+    /// A request whose inference thread cannot take it runs on a thread of
+    /// its own and is answered all the same: where the thread's lock is
+    /// poisoned, and where the thread ended while its queue was still held.
+    /// The request after the second starts a new inference thread.
+    #[test]
+    fn a_request_the_inference_thread_refuses_runs_on_a_thread_of_its_own() {
+        let runs_on = |cache: &InferenceCache| {
+            on_its_thread(cache, || {
+                (std::thread::current().id(), REMEMBERS.with(Cell::get))
+            })
+            .unwrap()
+        };
+        let here = std::thread::current().id();
+        // A panic while the lock is held poisons it
+        let poisoned = warm_cache();
+        let running = Arc::clone(&poisoned.thread.running);
+        let _ = std::thread::spawn(move || {
+            let _held = running.lock().unwrap();
+            panic!("poison the jobs of the inference thread");
+        })
+        .join();
+        let (id, remembers) = runs_on(&poisoned);
+        assert_ne!(id, here);
+        assert!(!remembers, "ran on an inference thread");
+        // A queue that no thread reads any more
+        let ended = warm_cache();
+        let (jobs, queue) = mpsc::channel();
+        drop(queue);
+        ended.thread.running.lock().unwrap().thread = Some((0, jobs));
+        let (id, remembers) = runs_on(&ended);
+        assert_ne!(id, here);
+        assert!(!remembers, "ran on an inference thread");
+        assert!(
+            runs_on(&ended).1,
+            "the next request found no inference thread"
+        );
+    }
+
+    #[test]
+    fn a_module_whose_text_changes_is_read_again_on_the_inference_thread() {
+        let project = Project::new(&[]);
+        let uri = "file:///project/src/Item.elm";
+        let point = tree_sitter::Point::new(4, 6);
+        let cache = warm_cache();
+        let references = |source: &Arc<str>| {
+            let modules = [SourceModule {
+                uri,
+                source,
+                tree: None,
+            }];
+            let edits = field_references(
+                &modules,
+                std::slice::from_ref(&project.package_dir),
+                Some(&cache),
+                None,
+                uri,
+                point,
+            )
+            .expect("a field at the point")
+            .unwrap();
+            places(&edits)
+        };
+        let item: Arc<str> = Arc::from(ITEM);
+        let before = references(&item);
+        assert_eq!(before, vec!["Item.elm:5:7", "Item.elm:12:10"]);
+        assert_eq!(references(&item), before);
+        let changed: Arc<str> = Arc::from(format!(
+            "{ITEM}\n\nlabel : Item -> String\nlabel item =\n    item.title\n"
+        ));
+        assert_eq!(
+            references(&changed),
+            vec!["Item.elm:5:7", "Item.elm:12:10", "Item.elm:17:10"]
+        );
+        assert_eq!(references(&Arc::from(ITEM)), before);
+    }
 
     #[test]
     fn an_alias_of_the_same_name_in_another_module_takes_nothing_and_loses_nothing() {
@@ -6751,6 +7752,890 @@ type alias Other =
         );
         let other = project.references("Other.elm", "title").unwrap();
         assert_eq!(other, vec!["Main.elm:53:11", "Other.elm:5:7"]);
+    }
+
+    /// The fields of a level of a record chain, sorted by name, each with a
+    /// slot of its own
+    fn level_of(mut names: Vec<String>, slot: &mut u32) -> Vec<Field> {
+        names.sort();
+        names
+            .into_iter()
+            .map(|name| {
+                *slot += 1;
+                Field {
+                    name: name.into(),
+                    ty: Ty::Unit,
+                    slot: *slot,
+                }
+            })
+            .collect()
+    }
+
+    fn seen(fields: &[Field]) -> Vec<(String, u32)> {
+        fields
+            .iter()
+            .map(|f| (f.name.to_string(), f.slot))
+            .collect()
+    }
+
+    /// The slots of the two fields of each test of two names
+    type Tests = Vec<(u32, u32)>;
+
+    /// The full scan over the levels of a record chain: the fields of the
+    /// extension as they are, then each field of a deeper level whose name no
+    /// field before it has, sorted at the end by a comparison of its own, not
+    /// `flatten`'s. It calls `test` on the two fields of each test of two
+    /// names it makes, and gives the comparisons of its sort
+    fn full_scan(
+        levels: &[Vec<Field>],
+        test: &mut dyn FnMut(&Field, &Field),
+    ) -> (Vec<Field>, usize) {
+        let mut fields = levels[0].clone();
+        for row in &levels[1..] {
+            full_scan_row(&mut fields, row, test);
+        }
+        let mut compared = 0;
+        fields.sort_by(|a, b| {
+            compared += 1;
+            a.name.cmp(&b.name)
+        });
+        (fields, compared)
+    }
+
+    /// What `work` gives, with the comparisons of the sorts by `by_name` in it
+    fn counting_sorts<T>(work: impl FnOnce() -> T) -> (T, usize) {
+        FLATTEN_SORTS.with(|sorts| sorts.set(Some(0)));
+        let answer = work();
+        (answer, FLATTEN_SORTS.with(Cell::take).unwrap_or_default())
+    }
+
+    /// A row of the full scan, calling `test` on the two fields of each test
+    fn full_scan_row(fields: &mut Vec<Field>, row: &[Field], test: &mut dyn FnMut(&Field, &Field)) {
+        for field in row {
+            let found = fields.iter().any(|f| {
+                test(f, field);
+                f.name == field.name
+            });
+            if !found {
+                fields.push(field.clone());
+            }
+        }
+    }
+
+    /// The allocator of the test builds. It counts the allocations of a
+    /// thread, and the bytes they ask for, while a test lets it.
+    struct CountingAllocator;
+
+    thread_local! {
+        static ALLOCATIONS: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
+    }
+
+    fn count_allocation(bytes: usize) {
+        let _ = ALLOCATIONS.try_with(|counted| {
+            if let Some((allocations, total)) = counted.get() {
+                counted.set(Some((allocations + 1, total + bytes)));
+            }
+        });
+    }
+
+    unsafe impl std::alloc::GlobalAlloc for CountingAllocator {
+        unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+            count_allocation(layout.size());
+            unsafe { std::alloc::System.alloc(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+            unsafe { std::alloc::System.dealloc(ptr, layout) }
+        }
+
+        unsafe fn realloc(
+            &self,
+            ptr: *mut u8,
+            layout: std::alloc::Layout,
+            new_size: usize,
+        ) -> *mut u8 {
+            count_allocation(new_size);
+            unsafe { std::alloc::System.realloc(ptr, layout, new_size) }
+        }
+    }
+
+    #[global_allocator]
+    static COUNTING_ALLOCATOR: CountingAllocator = CountingAllocator;
+
+    /// What `work` gives, with what it costs beside its tests: the fields it
+    /// clones, and the allocations it makes and the bytes they ask for
+    fn cost_of<T>(work: impl FnOnce() -> T) -> (T, [usize; 3]) {
+        let clones = FIELD_CLONES.with(Cell::get);
+        ALLOCATIONS.with(|counted| counted.set(Some((0, 0))));
+        let answer = work();
+        let (allocations, bytes) = ALLOCATIONS.with(Cell::take).unwrap_or_default();
+        let clones = FIELD_CLONES.with(Cell::get) - clones;
+        (answer, [clones, allocations, bytes])
+    }
+
+    /// What `step` costs beside its tests, and the capacity of `fields` after it
+    fn step_cost(fields: &mut Vec<Field>, step: impl FnOnce(&mut Vec<Field>)) -> [usize; 4] {
+        let ((), [clones, allocations, bytes]) = cost_of(|| step(fields));
+        [clones, allocations, bytes, fields.capacity()]
+    }
+
+    /// The whole of `flatten`'s work on a chain beside its tests, or the full
+    /// scan's: the fields cloned, the allocations and their bytes, the capacity
+    /// of the fields given, and the comparisons of the sort
+    type Cost = [usize; 5];
+
+    /// `flatten` of the chain of `levels`, the last closed, each level behind a
+    /// bound type variable when `through_var`, with the slots of the two fields
+    /// of each test of two names it makes, and what a call costs that records
+    /// no tests
+    fn flatten_tested(
+        levels: &[Vec<Field>],
+        through_var: bool,
+    ) -> (Vec<(String, u32)>, Tests, Cost) {
+        let store = LazyStore::new(&[], &[], None, None);
+        let mut inference = Inference::new(&store, "a", None);
+        let mut row = None;
+        for fields in levels.iter().rev() {
+            let record = record_sorted(fields.clone(), row);
+            row = Some(if through_var {
+                let v = inference.new_var(0, false, None);
+                inference.vars[v as usize].link = Some(record);
+                Ty::Var(v)
+            } else {
+                record
+            });
+        }
+        let Some(Ty::Record(record)) = row.map(|r| inference.prune(&r)) else {
+            panic!("a chain of records")
+        };
+        let (((fields, _), sorts), [clones, allocations, bytes]) =
+            cost_of(|| counting_sorts(|| inference.flatten(&record)));
+        let capacity = match &fields {
+            Cow::Owned(fields) => fields.capacity(),
+            Cow::Borrowed(_) => 0,
+        };
+        let cost = [clones, allocations, bytes, capacity, sorts];
+        drop(fields);
+        FLATTEN_TESTS.with(|tests| *tests.borrow_mut() = Some(Vec::new()));
+        let (fields, _) = inference.flatten(&record);
+        let tests = FLATTEN_TESTS.with(|tests| tests.take()).unwrap_or_default();
+        (seen(&fields), tests, cost)
+    }
+
+    /// What the full scan of `levels` costs beside its tests, as `Cost`
+    fn full_scan_cost(levels: &[Vec<Field>]) -> Cost {
+        let ((fields, sorts), [clones, allocations, bytes]) =
+            cost_of(|| full_scan(levels, &mut |_, _| {}));
+        [clones, allocations, bytes, fields.capacity(), sorts]
+    }
+
+    /// `flatten` gives the full scan's fields, in its order, and its tail
+    /// on every chain of every level of up to three fields from three names,
+    /// up to three levels deep, on random chains up to six levels of up to
+    /// eight fields, and on random chains of wide rows, which may name a field
+    /// twice, and of levels of many fields. Names repeat within a level
+    /// and across levels, as in a project that does not compile; a level can
+    /// be empty; the levels follow each other directly or through a bound type
+    /// variable; and the chain ends closed, in a row variable, or in a type
+    /// that is no record
+    #[test]
+    fn flatten_gives_the_fields_of_the_full_scan() {
+        fn level(names: &[u8], slot: &mut u32) -> Vec<Field> {
+            level_of(
+                names.iter().map(|&n| char::from(n).to_string()).collect(),
+                slot,
+            )
+        }
+        fn check(levels: &[Vec<Field>], through_var: bool) {
+            let store = LazyStore::new(&[], &[], None, None);
+            let mut inference = Inference::new(&store, "a", None);
+            let expected = seen(&full_scan(levels, &mut |_, _| {}).0);
+            for end in 0..3 {
+                let (mut row, tail) = match end {
+                    0 => (None, Ok(None)),
+                    1 => {
+                        let v = inference.new_var(0, false, None);
+                        (Some(Ty::Var(v)), Ok(Some(v)))
+                    }
+                    _ => (Some(Ty::Unit), Err(())),
+                };
+                for fields in levels.iter().rev() {
+                    let record = record_sorted(fields.clone(), row);
+                    row = Some(if through_var {
+                        let v = inference.new_var(0, false, None);
+                        inference.vars[v as usize].link = Some(record);
+                        Ty::Var(v)
+                    } else {
+                        record
+                    });
+                }
+                let Some(Ty::Record(record)) = row.map(|r| inference.prune(&r)) else {
+                    panic!("a chain of records")
+                };
+                let (fields, rest) = inference.flatten(&record);
+                assert_eq!(seen(&fields), expected, "{levels:?}");
+                assert_eq!(rest, tail);
+            }
+        }
+        // Every sorted level of up to three of the names a, b and c
+        let mut choices: Vec<Vec<u8>> = vec![Vec::new()];
+        for len in 1..=3 {
+            for code in 0..3usize.pow(len) {
+                let names: Vec<u8> = (0..len)
+                    .map(|i| b'a' + (code / 3usize.pow(i) % 3) as u8)
+                    .collect();
+                if names.windows(2).all(|w| w[0] <= w[1]) {
+                    choices.push(names);
+                }
+            }
+        }
+        let mut chains: Vec<Vec<&[u8]>> = Vec::new();
+        for a in &choices {
+            chains.push(vec![a]);
+            for b in &choices {
+                chains.push(vec![a, b]);
+                for c in &choices {
+                    chains.push(vec![a, b, c]);
+                }
+            }
+        }
+        assert_eq!(chains.len(), 20 + 20 * 20 + 20 * 20 * 20);
+        for (n, chain) in chains.iter().enumerate() {
+            let mut slot = 0;
+            let levels: Vec<Vec<Field>> =
+                chain.iter().map(|names| level(names, &mut slot)).collect();
+            check(&levels, n % 2 == 1);
+        }
+        // Random chains, longer and wider, from a fixed seed
+        let mut seed: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut next = |bound: u64| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) % bound
+        };
+        for n in 0..2_000 {
+            let mut slot = 0;
+            let depth = 1 + next(6) as usize;
+            let levels: Vec<Vec<Field>> = (0..depth)
+                .map(|_| {
+                    let names: Vec<u8> = (0..next(9)).map(|_| b'a' + next(6) as u8).collect();
+                    level(&names, &mut slot)
+                })
+                .collect();
+            check(&levels, n % 2 == 1);
+        }
+        // Random chains of wide rows of distinct names against few and many
+        // fields gathered, of wide rows that name a field twice, and of narrow
+        // rows
+        for n in 0..2_000 {
+            let mut slot = 0;
+            let depth = 1 + next(5) as usize;
+            let levels: Vec<Vec<Field>> = (0..depth)
+                .map(|_| {
+                    let width = match next(3) {
+                        0 => next(9),
+                        1 => 9 + next(60),
+                        _ => 69 + next(300),
+                    };
+                    let names = if next(4) == 0 {
+                        (0..width)
+                            .map(|_| format!("w{:03}", next(width / 2 + 1)))
+                            .collect()
+                    } else {
+                        let of = width + next(2 * width + 1);
+                        (0..of)
+                            .filter(|_| next(of) < width)
+                            .map(|k| format!("{}{k}", "w".repeat(1 + (k % 3) as usize)))
+                            .collect()
+                    };
+                    level_of(names, &mut slot)
+                })
+                .collect();
+            check(&levels, n % 2 == 1);
+        }
+    }
+
+    /// Each test of two names that `flatten` makes is one that the full scan
+    /// makes, of the same two fields, as often or less, on every chain below,
+    /// so its tests cost no more whatever a test costs. The whole call of
+    /// `flatten` clones as many fields as the full scan, makes the same
+    /// allocations of the same sizes, gives a list of the same capacity, and
+    /// sorts it with as many comparisons as the full scan's own sort; row by
+    /// row from the same fields, so does `add_row`. What no test sees is work
+    /// that neither clones a field, allocates, tests two names nor compares two
+    /// in a sort. The chains:
+    /// rows of every width up to 80 and a few wider, against 0 to 1,100 fields
+    /// gathered, with none, some or all of their names gathered, at the front
+    /// or the back; the shapes that made earlier versions of `flatten` dearer
+    /// (narrow and wide rows in turn after a wide one, a few fields under many,
+    /// rows of eight names again and again, a wide row of names already
+    /// gathered under a mixin chain, a wide row that names one field many
+    /// times with a few new names, a wide alias over a small record whose
+    /// names it has, long chains of rows of two fields, many reads closed by
+    /// a wide record, names that share a long start, of lengths all different
+    /// and of one length); names many times over; and random chains
+    #[test]
+    fn flatten_tests_only_what_the_full_scan_tests() {
+        let names = |prefix: &str, range: std::ops::Range<usize>| -> Vec<String> {
+            range.map(|i| format!("{prefix}{i}")).collect()
+        };
+        let mixed = |range: std::ops::Range<usize>| -> Vec<String> {
+            range
+                .map(|i| format!("{}{i}", "m".repeat(1 + i % 5)))
+                .collect()
+        };
+        let again = |name: &str, times: usize| vec![name.to_string(); times];
+        let mut shapes: Vec<Vec<Vec<String>>> = Vec::new();
+        for gathered in [0, 1, 2, 10, 63, 64, 65, 200, 1_000, 1_100] {
+            let widths = (1..=80).chain([100, 200, 1_000]);
+            for width in widths {
+                let outer = names("g", 0..gathered);
+                // None gathered, all gathered from the front, all from the
+                // back, every other one
+                shapes.push(vec![outer.clone(), names("r", 0..width)]);
+                shapes.push(vec![outer.clone(), names("g", 0..width.min(gathered))]);
+                let back = gathered.saturating_sub(width);
+                shapes.push(vec![outer.clone(), names("g", back..gathered)]);
+                let half = (0..width).map(|i| {
+                    if i % 2 == 0 {
+                        format!("g{i}")
+                    } else {
+                        format!("r{i}")
+                    }
+                });
+                shapes.push(vec![outer, half.collect()]);
+            }
+        }
+        // Narrow and wide rows in turn after a wide row, with new names and
+        // with the wide row's names
+        for wide in [8, 9, 16, 64] {
+            let mut alternating = vec![names("h", 0..300)];
+            let mut shadowing = vec![names("h", 0..300)];
+            for k in 0..20 {
+                let width = if k % 2 == 0 { 1 } else { wide };
+                alternating.push(names(&format!("a{k}_"), 0..width));
+                shadowing.push(names("h", k..k + width));
+            }
+            shapes.push(alternating);
+            shapes.push(shadowing);
+        }
+        // A few fields under many, and many under a few
+        for few in 1..=12 {
+            shapes.push(vec![names("o", 0..1_000), names("b", 0..few)]);
+            shapes.push(vec![names("b", 0..few), names("o", 0..1_000)]);
+        }
+        // Rows of eight names again and again under an outer row, the names
+        // the outer row's or new ones
+        for (outer, levels) in [(100, 8), (500, 20), (1_000, 40)] {
+            let mut gathered = vec![names("o", 0..outer)];
+            let mut repeated = vec![names("o", 0..outer)];
+            for _ in 0..levels {
+                gathered.push(names("o", 0..8));
+                repeated.push(names("s", 0..8));
+            }
+            shapes.push(gathered);
+            shapes.push(repeated);
+        }
+        // A wide row of eight mixin names and many more, over a chain of the
+        // mixin: every row after the first has only names already gathered
+        for (levels, more) in [
+            (2, 200),
+            (5, 200),
+            (10, 60),
+            (10, 200),
+            (10, 400),
+            (15, 400),
+            (15, 1_000),
+            (30, 200),
+        ] {
+            let mut chain = vec![[names("mix", 0..8), names("wide", 0..more)].concat()];
+            for _ in 0..levels {
+                chain.push(names("mix", 0..8));
+            }
+            shapes.push(chain);
+        }
+        // A record that names one field many times, over a row of a few new
+        // names that sort first and the same field many times more
+        for (outer, row, fresh) in [
+            (40, 500, 1),
+            (63, 500, 4),
+            (64, 500, 4),
+            (70, 500, 1),
+            (70, 500, 4),
+            (70, 2_000, 4),
+        ] {
+            let mut first = vec!["title".to_string()];
+            first.extend(again("xs", outer));
+            let mut second = names("a", 0..fresh);
+            second.extend(again("xs", row));
+            shapes.push(vec![first, second]);
+        }
+        // A wide alias, once or on several levels, over a small record whose
+        // names are its first ones
+        for (wide, small, levels) in [
+            (200, 8, 1),
+            (400, 16, 1),
+            (1_000, 64, 1),
+            (200, 8, 3),
+            (1_000, 64, 3),
+        ] {
+            let mut chain: Vec<Vec<String>> = (0..levels).map(|_| names("f", 0..wide)).collect();
+            chain.push(names("f", 0..small));
+            shapes.push(chain);
+        }
+        // Long chains of rows of two fields, one new and one gathered, onto
+        // tens of fields
+        for base in [10, 40, 100] {
+            let mut chain = vec![mixed(0..base)];
+            for k in 0..50 {
+                chain.push(vec![format!("m{k}"), format!("n{k}")]);
+            }
+            shapes.push(chain);
+        }
+        // Many reads of one field each, closed by a wide record with them all
+        for (reads, width) in [(5, 1_000), (50, 1_000), (200, 2_000)] {
+            let mut chain: Vec<Vec<String>> = (0..reads).map(|k| names("k", k..k + 1)).collect();
+            chain.push(names("k", 0..width));
+            shapes.push(chain);
+        }
+        // Names that share a long start, of lengths all different or of one
+        // length
+        for start in [0, 50, 150, 500] {
+            let start = "x".repeat(start);
+            for (gathered, width) in [
+                (7, 100),
+                (17, 78),
+                (40, 100),
+                (80, 100),
+                (48, 112),
+                (15, 985),
+                (300, 1_000),
+            ] {
+                let long = |from: usize, count: usize| -> Vec<String> {
+                    (from..from + count)
+                        .map(|k| format!("{start}{}", "a".repeat(k)))
+                        .collect()
+                };
+                shapes.push(vec![long(width + 1, gathered), long(1, width)]);
+                shapes.push(vec![
+                    names(&start, 10_000..10_000 + gathered),
+                    names(&start, 20_000..20_000 + width),
+                ]);
+            }
+        }
+        // Names many times over
+        shapes.push(vec![again("x", 300), again("x", 300)]);
+        shapes.push(vec![names("x", 1..2), again("x0", 500)]);
+        shapes.push(vec![names("g", 0..500), again("x", 500)]);
+        shapes.push(vec![names("g", 0..500), again("g0", 500)]);
+        let mut late_twice = names("r", 0..499);
+        late_twice.push("r498".to_string());
+        shapes.push(vec![names("g", 0..1_000), late_twice]);
+        // Random chains
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = |bound: u64| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) % bound
+        };
+        for _ in 0..1_000 {
+            let depth = 1 + next(8) as usize;
+            let pool = 1 + next(400);
+            shapes.push(
+                (0..depth)
+                    .map(|_| {
+                        let width = [next(3), next(12), next(150)][next(3) as usize];
+                        (0..width).map(|_| format!("p{}", next(pool))).collect()
+                    })
+                    .collect(),
+            );
+        }
+        for (index, shape) in shapes.iter().enumerate() {
+            let mut slot = 0;
+            let levels: Vec<Vec<Field>> = shape
+                .iter()
+                .map(|names| level_of(names.clone(), &mut slot))
+                .collect();
+            let mut full_times: HashMap<(u32, u32), usize> = HashMap::default();
+            let (expected, _) = full_scan(&levels, &mut |f, field| {
+                *full_times.entry((f.slot, field.slot)).or_default() += 1
+            });
+            // A closed record alone costs nothing: `flatten` gives its fields
+            // as they are
+            let full_cost = if levels.len() > 1 {
+                full_scan_cost(&levels)
+            } else {
+                [0; 5]
+            };
+            // Each field of a row under a field is tested at least once
+            let at_least: usize = levels
+                .iter()
+                .skip_while(|level| level.is_empty())
+                .skip(1)
+                .map(Vec::len)
+                .sum();
+            for through_var in [false, true] {
+                let (got, tests, cost) = flatten_tested(&levels, through_var);
+                assert_eq!(got, seen(&expected), "shape {index}");
+                assert_eq!(
+                    cost, full_cost,
+                    "shape {index}: clones, allocations, bytes, capacity, comparisons"
+                );
+                assert!(tests.len() >= at_least, "shape {index}: too few tests");
+                let mut times = full_times.clone();
+                for test in tests {
+                    let left = times.entry(test).or_default();
+                    assert!(
+                        *left > 0,
+                        "shape {index}: a test of slots {test:?} past the full scan's"
+                    );
+                    *left -= 1;
+                }
+            }
+            let (mut bounded, mut full) = (levels[0].clone(), levels[0].clone());
+            for (row, level) in levels[1..].iter().zip(1..) {
+                let cost = step_cost(&mut bounded, |fields| add_row(fields, row));
+                let full_cost = step_cost(&mut full, |fields| {
+                    full_scan_row(fields, row, &mut |_, _| {})
+                });
+                assert_eq!(seen(&bounded), seen(&full), "shape {index}, level {level}");
+                assert_eq!(
+                    cost, full_cost,
+                    "shape {index}, level {level}: clones, allocations, bytes, capacity"
+                );
+            }
+        }
+    }
+
+    /// An extension that names a field twice, in a project that does not
+    /// compile, keeps both fields, as the full scan does, and so the server
+    /// refuses to rename it. Merged into one field, the rename would edit
+    /// where the full scan's answer is a refusal
+    #[test]
+    fn an_extension_that_names_a_field_twice_keeps_both() {
+        let project = Project::new(&[(
+            "Main.elm",
+            "module Main exposing (..)
+
+type alias Base =
+    { other : Int
+    , title : String
+    }
+
+type alias ExtDup r =
+    { r | title : String, title : String }
+
+type alias Combined =
+    ExtDup Base
+
+bridge : Combined -> String
+bridge c =
+    let
+        _ = if True then c else { other = 1, title = \"x\" }
+        f u = u.title
+    in
+    c.title
+",
+        )]);
+        let refused = project
+            .rename("Main.elm", "title :", "heading")
+            .unwrap_err();
+        assert!(
+            refused.contains("could not tell the type of the record"),
+            "{refused}"
+        );
+        let references = project.references("Main.elm", "title :").unwrap_err();
+        assert!(
+            references.contains("could not tell the type of the record"),
+            "{references}"
+        );
+    }
+
+    /// `Html` and `Html.Attributes` as project modules, whose values are
+    /// named like fields and take no record
+    const HTML: &str = "module Html exposing (div, span, text)
+
+
+text : String -> String
+text s =
+    s
+
+
+span : List String -> List String -> String
+span _ _ =
+    \"\"
+
+
+div : List String -> List String -> String
+div _ _ =
+    \"\"
+";
+
+    const HTML_ATTRIBUTES: &str = "module Html.Attributes exposing (title)
+
+
+title : String -> String
+title s =
+    s
+";
+
+    const NAMED: &str = "module Shapes exposing (..)
+
+
+type alias Named r =
+    { r | text : String }
+";
+
+    /// `Card` with the fields `fields`, and `default` built from `values`
+    fn card_of(fields: &str, values: &str) -> String {
+        format!(
+            "module Card exposing (Card, default)\n\n\ntype alias Card =\n    {{ {fields} }}\n\n\ndefault : Card\ndefault =\n    {{ {values} }}\n"
+        )
+    }
+
+    /// A helper of `Ui` whose annotation is `ty`, and a `Main` that passes
+    /// it `Card.default` in `call`
+    fn ui_and_main(helper: &str, ty: &str, body: &str, call: &str) -> (String, String) {
+        (
+            format!("module Ui exposing ({helper})\n\nimport Shapes exposing (..)\n\n\n{helper} : {ty}\n{helper} r =\n    {body}\n"),
+            format!("module Main exposing (main)\n\nimport Card\nimport Html\nimport Ui\n\n\n{call}\n"),
+        )
+    }
+
+    /// Whether `refused` refuses because the same values pass through the
+    /// records of `records`, which have to keep one name for their fields
+    fn one_record(refused: &Result<(), String>, records: &[&str]) -> bool {
+        refused.as_ref().is_err_and(|reason| {
+            reason.contains("the same values pass through records of")
+                && records.iter().all(|record| reason.contains(record))
+        })
+    }
+
+    /// A value annotation that applies an extensible alias to a closed
+    /// record inline (`Named {}`) declares a record of its own. Where a
+    /// caller passes a `Card` to it, the two records are one, though the
+    /// caller spells the field only as a value of a module (`Html.text`) and
+    /// the alias only as a module (`Card.default`). A caller that spells
+    /// neither is not read: a rename then answers, and a removal refuses all
+    /// the same.
+    #[test]
+    fn a_record_that_an_annotation_applies_an_extensible_alias_to_joins_its_callers_records() {
+        let one = card_of("text : String", "text = \"a\"");
+        let two = card_of(
+            "text : String, label : String",
+            "text = \"a\", label = \"b\"",
+        );
+        // Each case: what it is, its `Card`, its `Ui` and `Main`, whether the
+        // record is behind an alias, and whether the caller is read
+        let cases = [
+            ("the helper named like the field", &one, ui_and_main("text", "Named {} -> String", "r.text", "main =\n    Html.text (Ui.text Card.default)"), false, true),
+            ("the helper named otherwise", &one, ui_and_main("show", "Named {} -> String", "r.text", "main =\n    Html.text (Ui.show Card.default)"), false, true),
+            ("a caller that spells the field nowhere", &one, ui_and_main("show", "Named {} -> String", "r.text", "main =\n    Html.span [] [ plain ]\n\n\nplain =\n    Ui.show Card.default"), false, false),
+            ("the rest of the record inline, and a caller that spells neither field", &two, ui_and_main("show", "Named { label : String } -> String", "r.label", "main =\n    Html.span [] [ Html.span [] [], plain ]\n\n\nplain =\n    Html.span [] [ Ui.show Card.default |> always \"\" ]"), false, false),
+            ("the same record behind an alias", &one, ui_and_main("show", "Plain -> String", "r.text", "main =\n    Html.text (Ui.show Card.default)"), true, true),
+        ];
+        let mut wrong = Vec::new();
+        for (case, card, (ui, main), behind_alias, read) in cases {
+            let shapes = if behind_alias {
+                format!("{NAMED}\n\ntype alias Plain =\n    Named {{}}\n")
+            } else {
+                NAMED.to_string()
+            };
+            let project = Project::new(&[
+                ("Card.elm", card),
+                ("Shapes.elm", &shapes),
+                ("Ui.elm", &ui),
+                ("Main.elm", &main),
+                ("Html.elm", HTML),
+            ]);
+            let removal = project.removal("Card.elm", "text :").map(|_| ());
+            if !one_record(&removal, &["Card.Card", "Shapes.Named"]) {
+                wrong.push(format!("{case}: removal {removal:?}"));
+            }
+            if !read {
+                continue;
+            }
+            let rename = project.rename("Card.elm", "text :", "fresh");
+            if !rename
+                .as_ref()
+                .is_err_and(|e| e.contains("Card") && e.contains("Named"))
+            {
+                wrong.push(format!("{case}: rename {rename:?}"));
+            }
+            let references = project.references("Card.elm", "text :").unwrap();
+            for place in ["Card.elm:5:7", "Card.elm:10:7", "Shapes.elm:5:11"] {
+                if !references.iter().any(|p| p == place) {
+                    wrong.push(format!("{case}: {place} not in {references:?}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// An extensible alias without the field applied to a closed alias with
+    /// it (`Ext Base`), in a value annotation, behind an alias (`Shown`), in
+    /// a custom type, and behind an alias in a `let` annotation of the
+    /// caller. The caller of the custom type spells its variant (`Boxed`),
+    /// and the `let` annotation the alias, as the only roads to `Base`. Where a caller passes a
+    /// `Card` to it, `Base` and `Card` are one record, though the caller
+    /// spells the field only as a value of a module (`Html.text`) and `Card`
+    /// only as a module. A caller that spells neither field nor constructor
+    /// (`span`) is read for the constructor calls of a removal all the same.
+    #[test]
+    fn a_mixin_without_the_field_applied_to_a_record_with_it_joins_its_callers_records() {
+        let card = card_of("text : String, count : Int", "text = \"a\", count = 1");
+        let shapes = "module Shapes exposing (..)\n\n\ntype alias Base =\n    { text : String }\n\n\ntype alias Ext r =\n    { r | count : Int }\n\n\ntype alias Shown =\n    Ext Base\n\n\ntype Box\n    = Boxed (Ext Base)\n";
+        let ui = "module Ui exposing (boxed, show, shown)\n\nimport Shapes exposing (..)\n\n\nshow : Ext Base -> String\nshow r =\n    String.fromInt r.count\n\n\nshown : Shown -> String\nshown r =\n    String.fromInt r.count\n\n\nboxed : Box -> String\nboxed (Boxed r) =\n    String.fromInt r.count\n";
+        let cases = [
+            ("value", "Html.text (Ui.show Card.default)"),
+            ("alias", "Html.text (Ui.shown Card.default)"),
+            ("custom", "Html.text (Ui.boxed (Boxed Card.default))"),
+            ("let", "let\n        f : Shown -> String\n        f r =\n            String.fromInt r.count\n    in\n    Html.text (f Card.default)"),
+            ("span", "Html.span [] [ Ui.show Card.default ]"),
+        ];
+        let mut wrong = Vec::new();
+        for (case, body) in cases {
+            let main = format!("module Main exposing (main)\n\nimport Card\nimport Html\nimport Shapes exposing (..)\nimport Ui\n\n\nmain =\n    {body}\n");
+            let project = Project::new(&[
+                ("Card.elm", &card),
+                ("Shapes.elm", shapes),
+                ("Ui.elm", ui),
+                ("Main.elm", &main),
+                ("Html.elm", HTML),
+            ]);
+            let removal = project.removal("Card.elm", "text :").map(|_| ());
+            if !one_record(&removal, &["Card.Card", "Shapes.Base"]) {
+                wrong.push(format!("{case}: removal {removal:?}"));
+            }
+            let rename = project.rename("Card.elm", "text :", "fresh").map(|_| ());
+            if case != "span" && !one_record(&rename, &["Card.Card", "Shapes.Base"]) {
+                wrong.push(format!("{case}: rename {rename:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// A mixin applied inline to the rest of a record (`Titled { body :
+    /// String }`), called with a `Page` in a declaration that spells `title`
+    /// only as a value of a module (`Attr.title`)
+    #[test]
+    fn a_mixin_applied_inline_joins_the_record_of_its_callers() {
+        let mixin = "module Mixin exposing (Titled)\n\n\ntype alias Titled r =\n    { r | title : String }\n";
+        let layout = "module Layout exposing (heading)\n\nimport Mixin exposing (Titled)\n\n\nheading : Titled { body : String } -> String\nheading page =\n    page.body\n";
+        let page = "module Page exposing (Page, home)\n\n\ntype alias Page =\n    { title : String, body : String }\n\n\nhome : Page\nhome =\n    { title = \"Home\", body = \"Welcome\" }\n";
+        let main = "module Main exposing (main)\n\nimport Html\nimport Html.Attributes as Attr\nimport Layout\nimport Page\n\n\nmain =\n    Html.div [ Attr.title \"site\" ] [ Html.text (Layout.heading Page.home) ]\n";
+        let project = Project::new(&[
+            ("Mixin.elm", mixin),
+            ("Layout.elm", layout),
+            ("Page.elm", page),
+            ("Main.elm", main),
+            ("Html.elm", HTML),
+            ("Html/Attributes.elm", HTML_ATTRIBUTES),
+        ]);
+        let refused = project
+            .rename("Page.elm", "title :", "heading")
+            .unwrap_err();
+        assert!(
+            refused.contains("Page") && refused.contains("Titled"),
+            "{refused}"
+        );
+        let removal = project.removal("Page.elm", "title :").map(|_| ());
+        assert!(
+            one_record(&removal, &["Page.Page", "Mixin.Titled"]),
+            "{removal:?}"
+        );
+        assert_eq!(
+            project.references("Page.elm", "title :").unwrap(),
+            ["Mixin.elm:5:11", "Page.elm:5:7", "Page.elm:10:7"]
+        );
+    }
+
+    /// A function that reads some fields of its argument and then hands it to
+    /// one that takes a record of many fields: the type of the argument is the
+    /// rows of the fields read and then a row of the other fields, which holds
+    /// the names read again. Every field is one field from wherever it is
+    /// asked for
+    #[test]
+    fn the_fields_read_of_a_wide_record_are_found_in_it() {
+        let fields: Vec<String> = (0..200).map(|k| format!("key{k:03}")).collect();
+        let reads: Vec<String> = (0..20).map(|k| format!("r.key{:03}", 2 * k)).collect();
+        let main = format!(
+            "module Main exposing (main)\n\n\ntype alias Wide =\n    {{ {} }}\n\n\nfooter : Wide -> List String\nfooter w =\n    [ w.key001 ]\n\n\nview r =\n    [ {} ] ++ footer r ++ footer r\n\n\nwide : Wide\nwide =\n    {{ {} }}\n\n\nmain =\n    view wide\n",
+            fields.iter().map(|f| format!("{f} : String")).collect::<Vec<_>>().join("\n    , "),
+            reads.join(", "),
+            fields.iter().map(|f| format!("{f} = \"\"")).collect::<Vec<_>>().join("\n    , "),
+        );
+        let project = Project::new(&[("Main.elm", &main)]);
+        assert_eq!(
+            project.references("Main.elm", "key010 :").unwrap(),
+            ["Main.elm:15:7", "Main.elm:213:59", "Main.elm:228:7"]
+        );
+    }
+
+    /// An alias extended twice over, with a function on an open row of it:
+    /// each field is one field from wherever it is asked for
+    #[test]
+    fn a_record_extended_on_several_levels_keeps_each_field_whole() {
+        let shapes = "module Shapes exposing (..)
+
+
+type alias Named r =
+    { r | name : String }
+
+
+type alias Titled r =
+    Named { r | title : String }
+
+
+type alias Item =
+    Titled { price : Int }
+
+
+describe : Item -> String
+describe it =
+    it.name ++ it.title
+
+
+retitle : Titled r -> Titled r
+retitle t =
+    { t | title = t.name }
+
+
+item : Item
+item =
+    { name = \"n\", title = \"t\", price = 1 }
+";
+        let project = Project::new(&[("Shapes.elm", shapes)]);
+        let title = [
+            "Shapes.elm:9:17",
+            "Shapes.elm:18:19",
+            "Shapes.elm:23:11",
+            "Shapes.elm:28:19",
+        ];
+        let name = [
+            "Shapes.elm:5:11",
+            "Shapes.elm:18:8",
+            "Shapes.elm:23:21",
+            "Shapes.elm:28:7",
+        ];
+        for (marker, uses) in [
+            ("title :", title),
+            ("title =", title),
+            ("name :", name),
+            ("name =", name),
+        ] {
+            assert_eq!(
+                project.references("Shapes.elm", marker).unwrap(),
+                uses,
+                "{marker}"
+            );
+        }
+        assert_eq!(
+            project.references("Shapes.elm", "price").unwrap(),
+            ["Shapes.elm:13:14", "Shapes.elm:28:32"]
+        );
     }
 
     #[test]
@@ -7457,14 +9342,14 @@ show account =
             "",
             "1",
         ];
+        let shared: Arc<str> = Arc::from(source);
         let sources = [SourceModule {
             uri: "file:///Kart.elm",
-            source,
-            source_arc: None,
+            source: &shared,
             tree: Some(&tree),
         }];
         let store = LazyStore::new(&sources, &[], None, None);
-        let module = Module::project("file:///Kart.elm", source, None, &store).unwrap();
+        let module = Module::project("file:///Kart.elm", &shared, &store).unwrap();
         let declarations: Vec<Node> = {
             let root = tree.root_node();
             let mut cursor = root.walk();
@@ -7503,6 +9388,25 @@ show account =
             }
         }
         assert!(module.words.get().is_some());
+    }
+
+    #[test]
+    fn a_module_whose_memo_holds_its_words_uses_them_at_once() {
+        let found = on_its_thread(&warm_cache(), || {
+            let text: Arc<str> = Arc::from("module Words exposing (..)\n\n\ntitle =\n    1\n");
+            let uri = "file:///remembered/Words.elm";
+            let sources = [SourceModule {
+                uri,
+                source: &text,
+                tree: None,
+            }];
+            let store = LazyStore::new(&sources, &[], None, None);
+            let module = || Module::project(uri, &text, &store).unwrap();
+            let before = module().words_for("title").is_some();
+            module().words_now();
+            (before, module().words_for("title").is_some())
+        });
+        assert_eq!(found, Some((false, true)));
     }
 
     #[test]
@@ -8272,5 +10176,538 @@ show account =
         let mut got = reach.by_two.clone();
         got.sort();
         assert_eq!(got, vec![3, 4], "expected Y and X in by_two, not Z");
+    }
+
+    thread_local! {
+        /// What a test leaves on a thread, which goes when the thread ends
+        static LEFT: RefCell<Option<mpsc::Sender<()>>> = const { RefCell::new(None) };
+    }
+
+    /// Whether the thread that `on` sent `sign` to has ended, which drops it
+    fn ended(sign: &mpsc::Receiver<()>, wait: std::time::Duration) -> bool {
+        sign.recv_timeout(wait) == Err(mpsc::RecvTimeoutError::Disconnected)
+    }
+
+    /// The inference thread ends once its cache is dropped, as on a rebuild
+    /// of the index, and once it has given way, after the jobs sent to it ran
+    #[test]
+    fn an_inference_thread_ends_with_its_cache_and_once_it_gave_way() {
+        let leave = |cache: &InferenceCache| {
+            let (sign, ends) = mpsc::channel();
+            on_its_thread(cache, move || {
+                LEFT.with(|left| *left.borrow_mut() = Some(sign))
+            });
+            ends
+        };
+        let cache = warm_cache();
+        let ends = leave(&cache);
+        assert!(!ended(&ends, std::time::Duration::from_millis(100)));
+        drop(cache);
+        assert!(ended(&ends, std::time::Duration::from_secs(10)));
+        let cache = warm_cache();
+        let ends = leave(&cache);
+        on_its_thread(&cache, || {
+            note_stack_low(stack_address() - 2 * STACK_KEPT_BYTES)
+        });
+        assert!(ended(&ends, std::time::Duration::from_secs(10)));
+        let next = leave(&cache);
+        assert!(!ended(&next, std::time::Duration::from_millis(100)));
+        drop(cache);
+        assert!(ended(&next, std::time::Duration::from_secs(10)));
+    }
+
+    thread_local! {
+        /// The packages of the requests of this thread
+        static PACKAGES: Project = Project::new(&[]);
+    }
+
+    /// An index's cache past its first request, whose requests then run on
+    /// its inference thread
+    fn warm_cache() -> Arc<InferenceCache> {
+        let cache = Arc::<InferenceCache>::default();
+        cache.served.store(true, Ordering::Relaxed);
+        cache
+    }
+
+    /// Run `work` on the inference thread of `cache`
+    fn on_its_thread<T: Send + 'static>(
+        cache: &InferenceCache,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> Option<T> {
+        on_thread(Some(&cache.thread), work)
+    }
+
+    /// What the four field requests of a server with `cache` answer for the
+    /// field at `marker` in `path`, with the texts held as the index holds
+    /// them, so that the inference thread remembers what it reads of them
+    fn remembered_answers(
+        cache: Option<&Arc<InferenceCache>>,
+        files: &[(&str, Arc<str>)],
+        path: &str,
+        marker: &str,
+    ) -> String {
+        PACKAGES.with(|project| {
+            let uris: Vec<String> = files
+                .iter()
+                .map(|(p, _)| format!("file:///project/src/{p}"))
+                .collect();
+            let modules: Vec<SourceModule> = files
+                .iter()
+                .zip(&uris)
+                .map(|((_, text), uri)| SourceModule {
+                    uri,
+                    source: text,
+                    tree: None,
+                })
+                .collect();
+            let (_, text) = files.iter().find(|(p, _)| *p == path).unwrap();
+            let offset = text.find(marker).expect("the marker");
+            let row = text[..offset].matches('\n').count();
+            let point = tree_sitter::Point::new(
+                row,
+                offset - text[..offset].rfind('\n').map_or(0, |n| n + 1),
+            );
+            let uri = format!("file:///project/src/{path}");
+            let packages = std::slice::from_ref(&project.package_dir);
+            let references = field_references(&modules, packages, cache, None, &uri, point);
+            let rename = rename_field(&modules, packages, cache, None, &uri, point, "fresh");
+            let removal = remove_field(&modules, packages, cache, None, &uri, point);
+            let definition = field_definition(&modules, packages, cache, None, &uri, point);
+            format!("{references:?}\n{rename:?}\n{removal:?}\n{definition:?}")
+        })
+    }
+
+    /// Whether the four answers of `remembered_answers` answer, none refusing
+    fn answered(answers: &str) -> bool {
+        let lines: Vec<&str> = answers.lines().collect();
+        lines.len() == 4
+            && lines[..3].iter().all(|line| line.starts_with("Some(Ok("))
+            && lines[3].starts_with("Some(")
+    }
+
+    fn item_answers(cache: Option<&Arc<InferenceCache>>, item: &Arc<str>) -> String {
+        remembered_answers(
+            cache,
+            &[("Item.elm", Arc::clone(item))],
+            "Item.elm",
+            "title :",
+        )
+    }
+
+    /// When the next request begins, the memo keeps a module of the project
+    /// only if the request has it with the same text. Who else still holds
+    /// an old text does not matter: the server keeps the text of a file that
+    /// was renamed (`elm.notifyFileRenamed`) or closed, and of an open file
+    /// that the index read again from the disk or that another module of its
+    /// name displaced. A package module stays while the package cache of the
+    /// index holds its text.
+    #[test]
+    fn the_next_request_finds_no_memo_of_a_module_the_index_no_longer_has() {
+        const OLD: &str = "file:///project/src/Old.elm";
+        let item: Arc<str> = Arc::from(ITEM);
+        let item_uri = "file:///project/src/Item.elm";
+        // Whether the index has the module with the same text, with another,
+        // or not at all; whether another holder keeps the old text; whether
+        // the memo of the old text stays
+        for (in_index, held, stays) in [
+            (None, false, false),
+            (None, true, false),
+            (Some(false), true, false),
+            (Some(true), true, true),
+        ] {
+            let cache = warm_cache();
+            let old: Arc<str> = Arc::from("module Old exposing (..)\n\n\nx =\n    1\n");
+            let address = Arc::as_ptr(&old) as *const u8 as usize;
+            let remembered = Arc::clone(&old);
+            let package: Arc<str> = Arc::from("module Kept exposing (..)\n");
+            let in_cache = Arc::clone(&package);
+            on_its_thread(&cache, move || {
+                module_memo(ModuleKey::Project(OLD.to_string()), remembered);
+                module_memo(ModuleKey::Package("/kept/Kept.elm".into()), in_cache);
+                let gone = Arc::from("module Gone exposing (..)\n");
+                module_memo(ModuleKey::Package("/gone/Gone.elm".into()), gone);
+            });
+            let again: Arc<str> = Arc::from(&*old);
+            let old = held.then_some(old);
+            let mut modules = vec![SourceModule {
+                uri: item_uri,
+                source: &item,
+                tree: None,
+            }];
+            if let Some(same) = in_index {
+                let text = if same { old.as_ref().unwrap() } else { &again };
+                modules.push(SourceModule {
+                    uri: OLD,
+                    source: text,
+                    tree: None,
+                });
+            }
+            let kept =
+                infer_field(
+                    &modules,
+                    &[],
+                    Some(&cache),
+                    None,
+                    item_uri,
+                    tree_sitter::Point::new(4, 6),
+                    RunMode::FieldClass,
+                    None,
+                    move |_: &mut Inference, _: &str, _| {
+                        Ok(MODULE_MEMO.with(|memos| {
+                            let memos = memos.borrow();
+                            let has =
+                                |path: &str| memos.contains_key(&ModuleKey::Package(path.into()));
+                            let old = memos.get(&ModuleKey::Project(OLD.to_string())).is_some_and(
+                                |entry| Arc::as_ptr(&entry.source) as *const u8 as usize == address,
+                            );
+                            (old, has("/kept/Kept.elm"), has("/gone/Gone.elm"))
+                        }))
+                    },
+                );
+            assert_eq!(
+                kept,
+                Some(Ok((stays, true, false))),
+                "{in_index:?}, held {held}"
+            );
+            drop(package);
+        }
+    }
+
+    /// Before a request, the memo of a module that the request has with
+    /// another text goes at once, and its old text with it, before any work
+    /// reads the module, and the budget of trees no longer counts its trees
+    #[test]
+    fn the_memo_of_a_module_given_another_text_goes_before_the_request_reads_it() {
+        let cache = warm_cache();
+        let gone = on_its_thread(&cache, || {
+            let uri = "file:///project/src/Old.elm";
+            let old: Arc<str> = Arc::from("module Old exposing (..)\n");
+            let memo = module_memo(ModuleKey::Project(uri.to_string()), Arc::clone(&old));
+            let tree = DeclTree::Owned(ElmParser::new().parse(&old).unwrap());
+            TREE_MEMORY.with(|kept| kept.set(tree_memory(&tree)));
+            memo.borrow_mut()
+                .decl_trees
+                .insert((0, old.len(), &[]), (tree, true));
+            drop(memo);
+            let source = Arc::from(&*old);
+            forget_modules_not_in(&[OwnedModule {
+                uri: uri.to_string(),
+                source,
+            }]);
+            let empty = MODULE_MEMO.with(|memos| memos.borrow().is_empty());
+            (empty, Arc::strong_count(&old), TREE_MEMORY.with(Cell::get))
+        });
+        assert_eq!(gone, Some((true, 1, 0)));
+    }
+
+    /// A request whose modules take more than the bound of the memos keeps
+    /// no memo once it answered, so that the thread does not keep more than
+    /// the bound while it waits for the next request
+    #[test]
+    fn a_request_past_the_bound_on_modules_keeps_no_memo_after_it() {
+        let cache = warm_cache();
+        let comment = " ".repeat(MEMO_MAX_MODULE_MEMORY / MODULE_MEMO_BYTES_PER_TEXT_BYTE);
+        let files = [
+            ("Item.elm", Arc::<str>::from(ITEM)),
+            (
+                "Large.elm",
+                Arc::from(format!("module Large exposing (..)\n\n\n{{-{comment}-}}\n")),
+            ),
+        ];
+        let alone = remembered_answers(None, &files, "Item.elm", "title :");
+        assert!(answered(&alone), "{alone}");
+        assert_eq!(
+            remembered_answers(Some(&cache), &files, "Item.elm", "title :"),
+            alone
+        );
+        let left = on_its_thread(&cache, || MODULE_MEMO.with(|memos| memos.borrow().len()));
+        assert_eq!(left, Some(0));
+    }
+
+    /// A request that panics fails alone: its thread gives way, with its
+    /// memo, and the next request answers on a new one
+    #[test]
+    fn a_request_that_panics_leaves_no_memo_and_the_next_request_answers() {
+        let cache = warm_cache();
+        let item: Arc<str> = Arc::from(ITEM);
+        let expected = item_answers(Some(&cache), &item);
+        assert!(answered(&expected), "{expected}");
+        let id = || on_its_thread(&cache, || std::thread::current().id()).unwrap();
+        let before = id();
+        let failed: Option<()> = on_its_thread(&cache, || panic!("a request that fails"));
+        assert!(failed.is_none());
+        assert_ne!(id(), before);
+        let remembered = on_its_thread(&cache, || MODULE_MEMO.with(|memos| memos.borrow().len()));
+        assert_eq!(remembered, Some(0));
+        assert_eq!(item_answers(Some(&cache), &item), expected);
+    }
+
+    #[test]
+    fn without_the_inference_thread_each_request_answers_on_a_thread_of_its_own() {
+        let item: Arc<str> = Arc::from(ITEM);
+        let expected = item_answers(Some(&warm_cache()), &item);
+        assert!(answered(&expected), "{expected}");
+        assert_eq!(item_answers(None, &item), expected);
+        assert_eq!(item_answers(None, &item), expected);
+        // A panic there fails its request alone
+        let failed: Option<()> = on_thread(None, || panic!("a request that fails"));
+        assert!(failed.is_none());
+        assert_eq!(item_answers(None, &item), expected);
+    }
+
+    /// A remembered tree serves the requests after the one that parsed it.
+    /// The first request of the inference thread keeps every tree it parses,
+    /// and no request after parses a declaration again.
+    #[test]
+    fn a_remembered_tree_is_not_parsed_again() {
+        let cache = warm_cache();
+        let files = [
+            ("Item.elm", Arc::<str>::from(ITEM)),
+            ("Main.elm", Arc::from(MAIN)),
+            ("Helpers.elm", Arc::from(helpers_text(3))),
+        ];
+        let parses = || {
+            on_its_thread(&cache, || WORK.with(|work| work.borrow_mut().clear()));
+            let answers = remembered_answers(Some(&cache), &files, "Item.elm", "title :");
+            let parsed = on_its_thread(&cache, || {
+                WORK.with(|work| work.borrow().get("declaration parse").copied())
+            });
+            (answers, parsed.flatten().unwrap_or(0))
+        };
+        let [(first, parsed_first), (second, parsed_second), (third, parsed_third)] =
+            [parses(), parses(), parses()];
+        assert!(answered(&first), "{first}");
+        assert_eq!(first, second);
+        assert_eq!(second, third);
+        assert!(parsed_first > 0);
+        assert_eq!(
+            (parsed_second, parsed_third),
+            (0, 0),
+            "parsed again of {parsed_first}"
+        );
+    }
+
+    /// A module of helpers for records with a `title`, which a module that
+    /// uses `Item` imports, so the inference reads its helpers one declaration
+    /// at a time, as it does not import `Item` itself
+    fn helpers_text(count: usize) -> String {
+        let mut text = "module Helpers exposing (..)\n".to_string();
+        for n in 0..count {
+            text.push_str(&format!(
+                "\n\nuse{n} : {{ r | title : String }} -> String\nuse{n} r =\n    r.title\n"
+            ));
+        }
+        text
+    }
+
+    /// The bound on trees of the test below, small so that its project is
+    const TREE_BOUND: usize = 1024 * 1024;
+
+    /// Helpers whose trees take more than twice `TREE_BOUND`
+    fn helpers() -> String {
+        let one = ElmParser::new().parse(&helpers_text(1)).unwrap();
+        let root = one.root_node();
+        let nodes = root
+            .named_child(root.named_child_count() - 1)
+            .unwrap()
+            .descendant_count();
+        helpers_text(2 * TREE_BOUND / (nodes * TREE_BYTES_PER_NODE) + 1)
+    }
+
+    const MAIN: &str = "module Main exposing (main)
+
+import Helpers
+import Item exposing (Item)
+
+
+main : Item -> String
+main item =
+    Helpers.use0 item ++ Helpers.use1 item ++ item.title
+";
+
+    /// Past the bound the trees that do not fit serve their request alone,
+    /// and the answers stay those of a thread that remembers nothing. A
+    /// module given a new text frees the budget of its old trees, so its new
+    /// trees are kept again. The inference thread takes `TREE_BOUND` in place
+    /// of `MEMO_MAX_TREE_MEMORY`.
+    #[test]
+    fn past_the_bound_on_trees_the_answers_stay_the_same() {
+        let mut files = [
+            ("Item.elm", Arc::<str>::from(ITEM)),
+            ("Main.elm", Arc::from(MAIN)),
+            ("Helpers.elm", Arc::from(helpers())),
+        ];
+        let helpers = files[2].1.matches("\nuse").count() / 2;
+        // A request on a thread of its own remembers nothing before it
+        let alone = remembered_answers(None, &files, "Item.elm", "title :");
+        assert!(answered(&alone), "{alone}");
+        let cache = warm_cache();
+        on_its_thread(&cache, || {
+            TEST_TREE_BOUND.with(|bound| bound.set(Some(TREE_BOUND)))
+        });
+        // The trees of Helpers.elm kept, the budget, and the memory of the
+        // trees that all memos keep
+        let kept = || {
+            on_its_thread(&cache, || {
+                MODULE_MEMO.with(|memos| {
+                    let memos = memos.borrow();
+                    let key = ModuleKey::Project("file:///project/src/Helpers.elm".to_string());
+                    let helpers = memos
+                        .get(&key)
+                        .map_or(0, |entry| entry.memo.borrow().decl_trees.len());
+                    let trees = memos
+                        .values()
+                        .map(|entry| entry.memo.borrow().tree_memory())
+                        .sum::<usize>();
+                    (helpers, TREE_MEMORY.with(Cell::get), trees)
+                })
+            })
+            .unwrap()
+        };
+        for (round, request) in [0, 1].into_iter().flat_map(|r| (0..3).map(move |q| (r, q))) {
+            if round == 1 && request == 0 {
+                // The same text, as a file that the editor saved again
+                files[2].1 = Arc::from(&*files[2].1);
+            }
+            let round = format!("{round}.{request}");
+            let answer = remembered_answers(Some(&cache), &files, "Item.elm", "title :");
+            assert_eq!(answer, alone, "round {round}");
+            let (kept, budget, trees) = kept();
+            assert!(
+                kept > 0 && kept < helpers,
+                "round {round}: {kept} of {helpers} trees kept"
+            );
+            assert!(
+                budget <= TREE_BOUND,
+                "round {round}: {budget} bytes of trees kept"
+            );
+            assert_eq!(
+                budget, trees,
+                "round {round}: the budget counts the trees kept"
+            );
+        }
+    }
+
+    /// On the inference thread a module's name and header go into its memo
+    /// when the module is first read, the module made again for the same text
+    /// takes the header its memo holds, and a value the memo holds is not
+    /// built again
+    #[test]
+    fn a_module_remembers_its_header_and_does_not_build_it_again() {
+        let found = on_its_thread(&warm_cache(), || {
+            let text: Arc<str> = Arc::from("module Header exposing (..)\n\n\nx =\n    1\n");
+            let uri = "file:///remembered/Header.elm";
+            let sources = [SourceModule {
+                uri,
+                source: &text,
+                tree: None,
+            }];
+            let store = LazyStore::new(&sources, &[], None, None);
+            let module = Module::project(uri, &text, &store).unwrap();
+            let memo = module.memo().unwrap();
+            let kept = (memo.borrow().name.is_some(), memo.borrow().header.is_some());
+            let header = memo.borrow().header.clone();
+            let again = Module::project(uri, &text, &store).unwrap();
+            let reused = Rc::ptr_eq(again.header.get().unwrap(), header.as_ref().unwrap());
+            let builds = Cell::new(0);
+            let build = || {
+                builds.set(builds.get() + 1);
+                header.clone().unwrap()
+            };
+            module.remembered(|memo| &mut memo.header, build);
+            module.remembered(|memo| &mut memo.header, build);
+            (kept, reused, builds.get())
+        });
+        assert_eq!(found, Some(((true, true), true, 0)));
+    }
+
+    /// The estimate of a tree parsed behind a module header counts the text
+    /// it holds as well
+    #[test]
+    fn the_memory_of_a_prefixed_tree_counts_its_text() {
+        let text = format!("{SLICE_PREFIX}x =\n    1\n");
+        let tree = ElmParser::new().parse(&text).unwrap();
+        let alone = tree_memory(&DeclTree::Owned(tree.clone()));
+        let prefixed = tree_memory(&DeclTree::Prefixed(tree, Rc::from(text.as_str())));
+        assert_eq!(prefixed, alone + text.len());
+    }
+
+    /// The memo keeps a declaration's tree by the kinds it was asked for, so
+    /// that the same span asked for as another kind answers as it would alone
+    #[test]
+    fn a_remembered_tree_is_kept_by_the_kinds_asked_for() {
+        let cache = warm_cache();
+        let clean = on_its_thread(&cache, || {
+            let text: Arc<str> = Arc::from("module M exposing (..)\n\n\nx =\n    1\n");
+            let uri = "file:///kinds/M.elm";
+            let sources = [SourceModule {
+                uri,
+                source: &text,
+                tree: None,
+            }];
+            let store = LazyStore::new(&sources, &[], None, None);
+            let module = Module::project(uri, &text, &store).unwrap();
+            let start = text.find("x =").unwrap();
+            let span = DeclSpan {
+                start_byte: start,
+                end_byte: text.len(),
+                start_line: 3,
+                start_col: 0,
+            };
+            let clean = |kinds| module.parse_decl(span, kinds).map(|(_, clean)| clean);
+            (
+                clean(&["value_declaration"]),
+                clean(&["type_alias_declaration"]),
+            )
+        });
+        assert_eq!(clean, Some((Some(true), Some(false))));
+    }
+
+    /// A module of many tiny declarations takes more memory per byte of its
+    /// text than the text alone tells, so its declarations count too
+    #[test]
+    fn the_memory_of_a_module_memo_counts_its_declarations() {
+        let cache = warm_cache();
+        let counted = on_its_thread(&cache, || {
+            let mut text = String::from("module M exposing (..)\n\n\n");
+            for k in 0..1_000 {
+                text.push_str(&format!("x{k} =\n    1\n\n\n"));
+            }
+            let text: Arc<str> = Arc::from(text);
+            let uri = "file:///tiny/M.elm";
+            let sources = [SourceModule {
+                uri,
+                source: &text,
+                tree: None,
+            }];
+            let store = LazyStore::new(&sources, &[], None, None);
+            Module::project(uri, &text, &store).unwrap().body();
+            let key = ModuleKey::Project(uri.to_string());
+            let memory = MODULE_MEMO.with(|memos| module_memo_memory(&memos.borrow()[&key]));
+            (memory, text.len())
+        });
+        let (memory, text) = counted.unwrap();
+        assert_eq!(
+            memory,
+            text * MODULE_MEMO_BYTES_PER_TEXT_BYTE + 1_000 * MODULE_MEMO_BYTES_PER_DECLARATION
+        );
+    }
+
+    #[test]
+    fn past_the_bound_on_modules_the_memo_is_dropped() {
+        let large: Arc<str> =
+            Arc::from("-".repeat(MEMO_MAX_MODULE_MEMORY / MODULE_MEMO_BYTES_PER_TEXT_BYTE + 1));
+        let small: Arc<str> = Arc::from("module S exposing (..)\n");
+        module_memo(
+            ModuleKey::Project("file:///large/L.elm".into()),
+            Arc::clone(&large),
+        );
+        module_memo(
+            ModuleKey::Project("file:///large/S.elm".into()),
+            Arc::clone(&small),
+        );
+        assert_eq!(MODULE_MEMO.with(|memos| memos.borrow().len()), 2);
+        trim_module_memo();
+        assert!(MODULE_MEMO.with(|memos| memos.borrow().is_empty()));
     }
 }
