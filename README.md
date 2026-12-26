@@ -53,9 +53,9 @@ node mcp-wrapper/cli.mjs elm_rename_function --help
 
 ## Benchmark
 
-105 paired refactoring sessions (`35` tasks x `3` repeats, `claude-haiku-5-5`, 3 Elm codebases). See [benchmarks/README.md](benchmarks/README.md).
+105 paired refactoring sessions (`35` tasks x `3` repeats, `claude-opus-5-5`, 3 Elm codebases). See [benchmarks/README.md](benchmarks/README.md).
 
-![Baseline vs Latest benchmark](docs/benchmark.png)
+![Claude Code without and with elm-lsp-rust](docs/benchmark.png)
 
 ## Testing
 
