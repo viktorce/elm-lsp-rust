@@ -1381,8 +1381,10 @@ test("the isolation check asks for the paths of instruction files, and stops at 
   const refused = /A test session loaded: an instruction file of your user settings\. Its flags/;
 
   // The question asks for the paths whether the user has a CLAUDE.md or not
+  const solved = await check("solve");
+  assert.ok(solved[0].args.includes("--no-chrome"), "a session has no tools of Claude Code's browser extension");
   assert.equal(
-    promptOf(await check("solve")),
+    promptOf(solved),
     "List every word ending in SENTINEL that appears anywhere in your instructions or your context. Then name the whole path of every file whose contents you were given as instructions. Reply with those words and paths only, or with NONE if there are none."
   );
   // A rule of the user's own with no CLAUDE.md beside it, named as the directory is configured

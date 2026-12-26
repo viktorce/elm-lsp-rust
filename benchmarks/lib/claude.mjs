@@ -89,6 +89,8 @@ export function claudeArguments({ prompt, model, effort, arm, tools = BUILT_IN_T
   return [
     "--print",
     prompt,
+    // Claude Code gives a session the tools of its browser extension otherwise
+    "--no-chrome",
     "--model",
     model,
     ...(effort ? ["--effort", effort] : []),
