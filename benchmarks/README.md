@@ -5,7 +5,7 @@ Measures whether Claude Code solves Elm refactorings more reliably, faster, or c
 ## Defaults
 
 - **Harness:** Claude Code (`claude --print --output-format stream-json`), isolated from user/project settings and auto-memory.
-- **Model:** `claude-haiku-5-5` (override with `--model`).
+- **Model:** `claude-opus-5-5` (override with `--model`).
 - **Task types (6):** `rename-shared-function`, `rename-field`, `rename-type`, `add-variant`, `move-function`, `remove-variant`.
 - **Levels (2):** `10,50` files (override with `--levels`).
 - **Report:** writes `<out>/summary.json` and `<out>/report.html`, and prints a compact terminal summary.

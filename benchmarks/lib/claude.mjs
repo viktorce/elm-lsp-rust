@@ -9,7 +9,7 @@ import { join, resolve } from "path";
 import { SERVER_NAME } from "../../mcp-wrapper/harnesses.mjs";
 import { ARMS } from "./arms.mjs";
 
-export const DEFAULT_MODEL = "claude-haiku-5-5";
+export const DEFAULT_MODEL = "claude-opus-5-5";
 export const BUILT_IN_TOOLS = ["Bash", "Read", "Edit", "Write", "Grep", "Glob"];
 export const EFFORTS = ["low", "medium", "high", "xhigh", "max"];
 export const LSP_PREFIX = `mcp__${SERVER_NAME}__`;

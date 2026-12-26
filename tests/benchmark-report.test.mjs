@@ -19,7 +19,7 @@ const record = (arm, outcome, costUsd, wallMs, repetition = 1) => ({
   files: 12,
   arm,
   repetition,
-  model: "claude-haiku-5-5",
+  model: "claude-opus-5-5",
   agentVersion: "2.1.0",
   languageServer: "0.3.39 (abcdef0)",
   outcome: ["time-limit", "budget-limit", "error"].includes(outcome) ? "agent-failed" : outcome,
@@ -78,7 +78,7 @@ test("the summary counts and takes medians per arm, and leaves the codebase's na
   assert.equal(summary.taskTypes[0].lsp.solved, 3);
 
   const text = formatSummary(summary);
-  assert.match(text, /Model: claude-haiku-5-5 \(Claude Code\)/);
+  assert.match(text, /Model: claude-opus-5-5 \(Claude Code\)/);
   assert.match(text, /baseline\s+solved 1\/3\s+median 50s\s+\$0\.40\s+2 tool calls/);
   assert.match(text, /lsp\s+solved 3\/3\s+median 20s\s+\$0\.30\s+3 tool calls/);
   assert.match(text, /rename-type\s+baseline:1\/3\s+lsp:3\/3/);

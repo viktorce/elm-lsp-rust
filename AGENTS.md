@@ -43,7 +43,11 @@ The suites need `elm` 0.19.1 and `elm-format` on `PATH`, and Node.js 20.4 or new
 - `mcp-wrapper/workspace.mjs` - Finds the Elm project of a file, checks that a path lies in it and writes the edits of a refactoring
 - `mcp-wrapper/errors.mjs` - `ToolError`, a failure that the agent is shown and can act on
 - `mcp-wrapper/harnesses.mjs` - How each harness registers the server, source of `docs/harnesses.md`
-- `benchmarks/` - Claude Code refactoring benchmark (`baseline` vs `lsp`, default `claude-haiku-5-5`, 6 task types, levels `10,50`)
+- `benchmarks/` - Claude Code refactoring benchmark (`baseline` vs `lsp`, default `claude-opus-5-5`, 6 task types, levels `10,50`)
+
+## Benchmarks
+
+Only run benchmarks with Opus.
 
 ## MCP Tool
 
