@@ -550,7 +550,7 @@ impl Workspace {
             if br.len() != prep.cases_needing_branch {
                 return Ok(super::AddVariantResult::error_with_info(
                     &format!(
-                        "Wrong number of branches: got {} but exactly {} case expression(s) need branches. Use elm_prepare_add_variant to see which cases need code.",
+                        "Wrong number of branches: got {} but exactly {} case expression(s) need branches. Leave branches out to get Debug.todo in each of them, or pass one entry per case.",
                         br.len(),
                         prep.cases_needing_branch
                     ),

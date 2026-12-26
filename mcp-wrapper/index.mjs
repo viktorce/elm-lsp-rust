@@ -79,15 +79,15 @@ const DIRECT_TOOLS = [
   },
   {
     name: "elm_add_variant",
-    description: "Add variant to Elm custom type and insert Debug.todo or custom case branches project-wide.",
+    description: "Add variant to Elm custom type and a Debug.todo branch to every case project-wide.",
     inputSchema: {
       type: "object",
       properties: {
         file: { type: "string" },
         type: { type: "string" },
         variant: { type: "string" },
-        args: { type: "string" },
-        branches: { type: "array" },
+        args: { type: "string", description: "Payload types, e.g. Int String" },
+        branches: { type: "array", description: "Only for own code instead of Debug.todo: one {AddCode:'expr'} per case" },
       },
       required: ["file", "type", "variant"],
     },
@@ -154,7 +154,7 @@ const ACTION_HELP = {
     "move_file(file, target) -> Move .elm file (absolute or relative to elm.json root, e.g. 'src/Sub/File.elm') and update module/imports.",
   notify_file_changed: "notify_file_changed(old_path, new_path) -> Update LSP index after external file rename/move.",
   add_variant:
-    "elm_add_variant(file, type, variant, args?, branches?, dry_run?) -> Pass dry_run:true to preview cases. args e.g. 'Int String'. branches: 'AddDebug' | {AddCode:'expr'} | {AddCodeWithImports:{imports:['Mod'],code:'expr'}}.",
+    "elm_add_variant(file, type, variant, args?, branches?, dry_run?) -> Pass dry_run:true to preview cases. args e.g. 'Int String'. Without branches every case gets Debug.todo. branches, one per case: 'AddDebug' | {AddCode:'expr'} | {AddCodeWithImports:{imports:['Mod'],code:'expr'}}.",
   remove_variant:
     "elm_remove_variant(file, name, type?, line?, char?, dry_run?) -> Pass dry_run:true to preview. Constructors become Debug.todo and pattern branches are removed.",
   remove_field:
@@ -375,7 +375,8 @@ function mapToolArgs(tool, p) {
   if (tool.name === "elm_code_actions" || tool.name === "elm_apply_code_action") {
     if (out.end_line === undefined) out.end_line = out.start_line;
     if (out.end_char === undefined) out.end_char = out.start_char;
-  } else if (tool.name === "elm_add_variant" && Array.isArray(out.branches) && out.branches.length === 0) {
+  } else if (tool.name === "elm_add_variant" && Array.isArray(out.branches) && out.branches.every((branch) => branch === "AddDebug")) {
+    // Debug.todo in every case is what the tool writes without branches, so their number does not matter
     delete out.branches;
   }
   return out;
@@ -465,6 +466,13 @@ function formatHelp(p, readOnly) {
 function validateArgs(toolName, schema, mapped) {
   const checked = schema.safeParse(mapped);
   if (!checked.success) {
+    if (checked.error.issues.every(({ path }) => path[0] === "branches")) {
+      throw new McpError(
+        ErrorCode.InvalidParams,
+        `Invalid branches for ${toolName}. Leave branches out to get Debug.todo in every case. For your own code pass one entry per case: ` +
+          `"AddDebug", {"AddCode":"expr"} or {"AddCodeWithImports":{"imports":["Mod"],"code":"expr"}}`
+      );
+    }
     throw new McpError(ErrorCode.InvalidParams, `Input validation error: Invalid arguments for ${toolName}: ${checked.error.message}`);
   }
   return checked.data;

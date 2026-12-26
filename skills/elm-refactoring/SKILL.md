@@ -19,5 +19,5 @@ Without an MCP client, run `node /path/to/elm-lsp-rust/mcp-wrapper/cli.mjs <tool
 
 - Pass absolute file paths (except `move_file` `target`, which resolves from `elm.json` when relative).
 - Omit `line`/`char` on refactoring tools to auto-find unambiguous declarations; when needed, `line` is 0-indexed and `char` counts UTF-8 bytes.
-- For `elm_add_variant` `branches`, pass one entry per case needing a branch: `"AddDebug"`, `{ "AddCode": "expr" }`, or `{ "AddCodeWithImports": { "imports": ["Mod"], "code": "expr" } }`.
+- `elm_add_variant` writes `Debug.todo` into every case that needs a branch. Pass `branches` only for your own code, one entry per case: `"AddDebug"`, `{ "AddCode": "expr" }`, or `{ "AddCodeWithImports": { "imports": ["Mod"], "code": "expr" } }`.
 - Refactoring tools write directly to disk; leave string literals, comments, and non-Elm files untouched (`rename_file` and `move_file` do update the module's name in comments) and verify with the compiler (`diagnostics` on the entry module).

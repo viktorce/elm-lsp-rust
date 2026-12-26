@@ -3011,6 +3011,21 @@ test("exposes 7 minimal tools within context budget, enforces read-only elm_quer
   assert.equal(added.isError, false, added.text);
   assert.match(readFileSync(statusFile, "utf-8"), /Archived/);
 
+  // "AddDebug" alone asks for the same, however many cases there are
+  const debugged = await callTool(client, "elm_add_variant", { file: statusFile, type: "Message", variant: "Paused", branches: ["AddDebug"] });
+  assert.equal(debugged.isError, false, debugged.text);
+  assert.equal(readFileSync(statusFile, "utf-8").match(/Paused ->\n\s+Debug\.todo/g).length, 2);
+
+  // Branches in a form of the caller's own, or too few with code in them, change nothing and are told what to do
+  const before = readFileSync(statusFile, "utf-8");
+  for (const branches of [[{ body: "0" }], [{ AddDebug: "Lost" }], [{ AddCode: "0" }]]) {
+    const refused = await callTool(client, "elm_add_variant", { file: statusFile, type: "Message", variant: "Lost", branches });
+    assert.equal(refused.isError, true);
+    assert.match(refused.text, /Leave branches out to get Debug\.todo in/);
+    assert.doesNotMatch(refused.text, /invalid_union/);
+  }
+  assert.equal(readFileSync(statusFile, "utf-8"), before);
+
   // Direct elm_rename reports ambiguity cleanly when a name declares both a type and a variant
   const ambig = join(project, "src/Ambig.elm");
   writeFileSync(ambig, "module Ambig exposing (Box(..))\n\ntype Box = Box Int\n");
