@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 use tower_lsp::lsp_types::*;
 
-use super::{ElmModule, ExposingInfo, ImportInfo, Workspace};
+use super::{ElmModule, ElmSymbol, ExposingInfo, ImportInfo, Workspace};
 use crate::elm_scan::{contains_whole_word, keep_declarations};
 use crate::field_inference::{bound_names, collect_pattern_names, text};
 use crate::parallel::in_parallel;
@@ -75,8 +75,12 @@ impl Declared {
     /// Build `Declared` directly from the indexed top-level symbols of an `ElmModule`,
     /// without parsing a tree-sitter AST.
     pub(super) fn from_module(module: &ElmModule) -> Self {
+        Self::from_symbols(&module.symbols)
+    }
+
+    pub(super) fn from_symbols<'s>(symbols: impl IntoIterator<Item = &'s ElmSymbol>) -> Self {
         let mut declared = Declared::default();
-        for sym in &module.symbols {
+        for sym in symbols {
             match sym.kind {
                 SymbolKind::FUNCTION => {
                     if sym.is_top_level {
@@ -794,10 +798,7 @@ impl Workspace {
         Ok(out)
     }
 
-    /// Whether `module` lets other modules see the name. For a package module
-    /// the index knows its declarations and not its exposing list, and a
-    /// package exposes its constructors through types the index does not
-    /// list them with.
+    /// Whether `module` lets other modules see the name
     pub(super) fn module_exposes(
         &self,
         declared: &Declarations,
@@ -806,24 +807,9 @@ impl Workspace {
         name: &str,
     ) -> bool {
         let Some(own) = declared.get(module) else {
-            if namespace == Namespace::Constructor {
-                return !self.package_entries_for(module, name).is_empty();
-            }
-            let qualified = format!("{}.{}", module, name);
             return self
-                .external_symbols()
-                .get(&qualified)
-                .is_some_and(|symbols| {
-                    symbols.iter().any(|symbol| match namespace {
-                        Namespace::Value => {
-                            matches!(symbol.kind, SymbolKind::FUNCTION | SymbolKind::INTERFACE)
-                        }
-                        Namespace::Type => {
-                            matches!(symbol.kind, SymbolKind::ENUM | SymbolKind::STRUCT)
-                        }
-                        Namespace::Constructor => false,
-                    })
-                });
+                .package_module(module)
+                .is_some_and(|exposed| exposed.has(namespace, name));
         };
         let exposing = match self.modules.get(module) {
             Some(elm_module) => &elm_module.exposing,
@@ -845,7 +831,7 @@ impl Workspace {
         name: &str,
     ) -> bool {
         self.module_exposes(declared, module, namespace, name)
-            || !(declared.contains_key(module) || self.is_package_module(module))
+            || !(declared.contains_key(module) || self.package_module(module).is_some())
     }
 
     /// Whether an import makes the name usable without a qualifier.
@@ -863,9 +849,8 @@ impl Workspace {
             ExposingInfo::Explicit(listed) => match declared.get(&import.module_name) {
                 Some(own) => exposed_in(listed, own, namespace, name),
                 None if namespace == Namespace::Constructor => self
-                    .package_entries_for(&import.module_name, name)
-                    .iter()
-                    .any(|entry| listed.contains(entry)),
+                    .package_module(&import.module_name)
+                    .is_some_and(|own| exposed_in(listed, &own, namespace, name)),
                 None => exposed_in(listed, &Declared::default(), namespace, name),
             },
         }

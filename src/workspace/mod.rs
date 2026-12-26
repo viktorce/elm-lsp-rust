@@ -613,16 +613,14 @@ impl GlobalSymbol {
     }
 }
 
-/// What the modules of the packages expose
+/// What single modules of the packages expose, as far as they were asked for: reading all
+/// of them takes longer than most requests
 #[derive(Default)]
-struct PackageIndex {
-    /// The symbols under their names alone and with their module in front
-    symbols: HashMap<String, Vec<GlobalSymbol>>,
-    /// The entries of an exposing list that let out a constructor, which is given with
-    /// its module in front: `Error(..)` for `Http.BadUrl`. A record alias is its own
-    /// constructor, and its name alone lets it out.
-    constructors: HashMap<String, Vec<String>>,
-    modules: HashSet<String>,
+struct PackageModules {
+    /// Where the packages are, looked up once: with one missing, that asks the compiler
+    dirs: OnceLock<Arc<Vec<PathBuf>>>,
+    /// By the module's name, `None` where no package has it
+    exposed: HashMap<String, Option<Arc<resolve::Declared>>>,
 }
 
 /// The directory of the test modules, beside elm.json, where elm-test looks
@@ -657,8 +655,10 @@ pub struct Workspace {
     tree_cache: Mutex<TreeCache>,
     spelling: Mutex<resolve::Spelling>,
     pub is_lamdera_project: bool,
-    /// What the packages declare (indexed lazily on first lookup)
-    packages: OnceLock<PackageIndex>,
+    /// The symbols that the packages expose, under their names alone and with their module
+    /// in front (indexed lazily on first lookup)
+    external_symbols: OnceLock<HashMap<String, Vec<GlobalSymbol>>>,
+    package_modules: Mutex<PackageModules>,
     /// What the field inference keeps of the modules between its calls
     pub(crate) module_cache: ModuleCache,
     /// The source files as the index last read them
@@ -697,7 +697,8 @@ impl Workspace {
             tree_cache: Mutex::new(TreeCache::default()),
             spelling: Mutex::default(),
             is_lamdera_project: false,
-            packages: OnceLock::new(),
+            external_symbols: OnceLock::new(),
+            package_modules: Mutex::default(),
             module_cache: ModuleCache::default(),
             file_stamps: HashMap::new(),
             elm_json_text: None,
@@ -859,29 +860,37 @@ impl Workspace {
     /// Symbols of the packages in the versions that elm.json names, indexed lazily
     /// on first lookup (for go-to-definition and external import resolution).
     pub fn external_symbols(&self) -> &HashMap<String, Vec<GlobalSymbol>> {
-        &self.packages().symbols
+        self.external_symbols
+            .get_or_init(|| self.load_external_packages())
     }
 
-    /// The entries of an exposing list that let out this constructor of a package's module
-    pub(super) fn package_entries_for(&self, module: &str, constructor: &str) -> &[String] {
-        self.packages()
-            .constructors
-            .get(&format!("{module}.{constructor}"))
-            .map_or(&[], Vec::as_slice)
-    }
-
-    /// Whether the module is one of a package that the index has read
-    pub(super) fn is_package_module(&self, module: &str) -> bool {
-        self.packages().modules.contains(module)
-    }
-
-    fn packages(&self) -> &PackageIndex {
-        self.packages.get_or_init(|| self.load_external_packages())
+    /// What a package's module exposes, or `None` where no package has the module
+    fn package_module(&self, module: &str) -> Option<Arc<resolve::Declared>> {
+        // Held while the module is read, so that of all the threads that need it one reads it
+        let mut modules = self.package_modules.lock().ok()?;
+        if let Some(known) = modules.exposed.get(module) {
+            return known.clone();
+        }
+        let below_src = PathBuf::from(module.replace('.', "/")).with_extension("elm");
+        let found: Vec<Vec<ElmSymbol>> = modules
+            .dirs
+            .get_or_init(|| self.package_dirs())
+            .iter()
+            .filter_map(|package| self.read_external_file(&package.join("src").join(&below_src)))
+            .filter(|(name, _, _)| name == module)
+            .map(|(_, _, symbols)| symbols)
+            .collect();
+        let exposed = (!found.is_empty())
+            .then(|| Arc::new(resolve::Declared::from_symbols(found.iter().flatten())));
+        modules
+            .exposed
+            .insert(module.to_string(), exposed.clone());
+        exposed
     }
 
     /// Index what the packages expose in the versions that elm.json names.
-    fn load_external_packages(&self) -> PackageIndex {
-        let mut index = PackageIndex::default();
+    fn load_external_packages(&self) -> HashMap<String, Vec<GlobalSymbol>> {
+        let mut index: HashMap<String, Vec<GlobalSymbol>> = HashMap::new();
         let files: Vec<PathBuf> = self
             .package_dirs()
             .iter()
@@ -894,23 +903,10 @@ impl Workspace {
         for (module_name, uri, file_symbols) in read.into_iter().flatten() {
             for symbol in file_symbols {
                 let global = GlobalSymbol::new(&symbol, &module_name, &uri);
-                let record = symbol
-                    .is_record_alias
-                    .then(|| (&symbol.name, symbol.name.clone()));
-                let open = format!("{}(..)", symbol.name);
-                let variants = symbol.variants.iter().map(|v| (&v.name, open.clone()));
-                for (constructor, entry) in variants.chain(record) {
-                    index
-                        .constructors
-                        .entry(format!("{module_name}.{constructor}"))
-                        .or_default()
-                        .push(entry);
-                }
                 for name in [format!("{}.{}", module_name, symbol.name), symbol.name] {
-                    index.symbols.entry(name).or_default().push(global.clone());
+                    index.entry(name).or_default().push(global.clone());
                 }
             }
-            index.modules.insert(module_name);
         }
         index
     }
@@ -2080,6 +2076,7 @@ fn is_declaration(identifier: tree_sitter::Node) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::test_support::project;
     use super::*;
     use std::fs;
     use tempfile::TempDir;
@@ -2165,6 +2162,56 @@ mod tests {
             package_in(&[cache], "author/shelf", "1.0.0 <= v < 2.0.0"),
             Some(newest)
         );
+    }
+
+    #[test]
+    fn a_rename_reads_only_the_package_modules_it_asks_about() {
+        let (dir, mut ws) = project(&[
+            (
+                "Main.elm",
+                "module Main exposing (..)\n\nimport Pile exposing (..)\nimport Shelf\n\n\nmain =\n    Shelf.first\n",
+            ),
+            (
+                "Shelf.elm",
+                "module Shelf exposing (first)\n\n\nfirst =\n    1\n",
+            ),
+            (
+                "Bare.elm",
+                "module Bare exposing (..)\n\nimport Pile exposing (..)\nimport Shelf exposing (first)\n\n\nbare =\n    first\n",
+            ),
+        ]);
+        let cache = dir.path().join("packages");
+        let pile = put_package(&cache, "author/pile", "1.0.0").join("src/Pile.elm");
+        let heap = put_package(&cache, "author/heap", "1.0.0").join("src/Heap.elm");
+        let source = "module Pile exposing (Closed, Open(..), Row, top)\n\n\ntype Closed\n    = Shut\n\n\ntype Open\n    = Ajar\n\n\ntype alias Row =\n    { a : Int }\n\n\ntop =\n    1\n\n\nhidden =\n    2\n";
+        fs::write(&pile, source).unwrap();
+        fs::write(&heap, "module Heap exposing (..)\n\n\nend =\n    1\n").unwrap();
+        let dirs = [&pile, &heap].map(|file| file.ancestors().nth(2).unwrap().to_path_buf());
+        ws.package_dirs = OnceLock::from(Arc::new(dirs.to_vec()));
+
+        let target = resolve::Target {
+            module: "Shelf",
+            name: "first",
+            namespace: Namespace::Value,
+        };
+        let rename = |new_name: &str| ws.rename_references(&target, new_name).unwrap();
+        assert!(rename("hidden").is_ok());
+        let refused = rename("top").unwrap_err();
+        assert!(refused.contains("the import of Pile exposes"), "{refused}");
+        assert!(ws.external_symbols.get().is_none());
+        let known = |module: &str| {
+            let modules = ws.package_modules.lock().unwrap();
+            modules.exposed.contains_key(module)
+        };
+        assert!(known("Pile") && !known("Heap"));
+
+        let pile = ws.package_module("Pile").unwrap();
+        for name in ["Ajar", "Row"] {
+            assert!(pile.has(Namespace::Constructor, name), "{name}");
+        }
+        assert!(pile.has(Namespace::Type, "Closed"));
+        assert!(!pile.has(Namespace::Constructor, "Shut"));
+        assert!(ws.package_module("Nowhere").is_none());
     }
 
     #[test]
