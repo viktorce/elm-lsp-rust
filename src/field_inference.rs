@@ -5936,7 +5936,8 @@ fn contains_ident(haystack: &str, needle: &str) -> bool {
 }
 
 /// Whether a variable `name` would clash with a name of the module or of the
-/// declaration that `node` stands in, which Elm does not let one shadow
+/// declaration that `node` stands in, which Elm does not let one shadow, or would
+/// hide a name that is used where the variable is seen, such as an imported function
 fn name_is_taken(node: Node, source: &str, name: &str, module: &Module) -> bool {
     if module.body().values.contains_key(name) {
         return true;
@@ -5948,7 +5949,30 @@ fn name_is_taken(node: Node, source: &str, name: &str, module: &Module) -> bool 
         }
         top = parent;
     }
-    binds_name(top, source, name)
+    binds_name(top, source, name) || uses_name(scope_of_pattern(node), source, name)
+}
+
+/// Where the variables of the pattern that `node` stands in are seen
+fn scope_of_pattern(node: Node) -> Node {
+    let mut scope = node;
+    let mut destructured = false;
+    while let Some(parent) = scope.parent() {
+        destructured |= scope.kind() == "pattern" && parent.kind() == "value_declaration";
+        scope = parent;
+        match scope.kind() {
+            "case_of_branch" | "anonymous_function_expr" | "let_in_expr" => break,
+            "value_declaration" if !destructured => break,
+            _ => {}
+        }
+    }
+    scope
+}
+
+fn uses_name(node: Node, source: &str, name: &str) -> bool {
+    matches!(node.kind(), "value_expr" | "record_base_identifier") && text(node, source) == name
+        || named_children(node)
+            .into_iter()
+            .any(|child| uses_name(child, source, name))
 }
 
 fn binds_name(node: Node, source: &str, name: &str) -> bool {
@@ -6739,6 +6763,51 @@ label request =
             .unwrap();
         let main = text_of(&changed, "Main.elm");
         assert!(main.contains("heading : String"), "{main}");
+    }
+
+    #[test]
+    fn a_pattern_variable_that_would_hide_an_imported_function_is_refused() {
+        let main = "module Main exposing (one, two)
+
+import Account exposing (Account)
+import Html exposing (heading)
+
+
+one : Account -> String
+one account =
+    let
+        shown { title } =
+            heading title
+    in
+    shown account
+
+
+two : Account -> String
+two { title } =
+    title
+";
+        let html = "module Html exposing (heading)\n\n\nheading : String -> String\nheading text =\n    text\n";
+        let project = |main: &str| {
+            Project::new(&[
+                ("Account.elm", ACCOUNT),
+                ("Html.elm", html),
+                ("Main.elm", main),
+            ])
+        };
+        let refusal = project(main)
+            .rename("Account.elm", "title", "heading")
+            .unwrap_err();
+        assert!(refusal.contains("already exists"), "{refusal}");
+        // Outside of what the pattern's variable holds the function may be used
+        let apart = main.replace("heading title", "title").replace(
+            "    shown account",
+            "    heading (shown account)",
+        );
+        let renamed = project(&apart)
+            .rename("Account.elm", "title", "heading")
+            .unwrap();
+        let main = text_of(&renamed, "Main.elm");
+        assert!(main.contains("shown { heading } =\n            heading\n"), "{main}");
     }
 
     #[test]
