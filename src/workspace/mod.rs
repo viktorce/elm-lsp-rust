@@ -618,8 +618,9 @@ impl GlobalSymbol {
 struct PackageIndex {
     /// The symbols under their names alone and with their module in front
     symbols: HashMap<String, Vec<GlobalSymbol>>,
-    /// The types that a constructor with its module in front, such as
-    /// `Http.BadUrl`, belongs to. A record alias is its own constructor.
+    /// The entries of an exposing list that let out a constructor, which is given with
+    /// its module in front: `Error(..)` for `Http.BadUrl`. A record alias is its own
+    /// constructor, and its name alone lets it out.
     constructors: HashMap<String, Vec<String>>,
     modules: HashSet<String>,
 }
@@ -861,8 +862,8 @@ impl Workspace {
         &self.packages().symbols
     }
 
-    /// The types of a package's module that have a constructor of this name
-    pub(super) fn package_types_of(&self, module: &str, constructor: &str) -> &[String] {
+    /// The entries of an exposing list that let out this constructor of a package's module
+    pub(super) fn package_entries_for(&self, module: &str, constructor: &str) -> &[String] {
         self.packages()
             .constructors
             .get(&format!("{module}.{constructor}"))
@@ -893,14 +894,17 @@ impl Workspace {
         for (module_name, uri, file_symbols) in read.into_iter().flatten() {
             for symbol in file_symbols {
                 let global = GlobalSymbol::new(&symbol, &module_name, &uri);
-                let record = symbol.is_record_alias.then_some(&symbol.name);
-                let variants = symbol.variants.iter().map(|variant| &variant.name);
-                for constructor in variants.chain(record) {
+                let record = symbol
+                    .is_record_alias
+                    .then(|| (&symbol.name, symbol.name.clone()));
+                let open = format!("{}(..)", symbol.name);
+                let variants = symbol.variants.iter().map(|v| (&v.name, open.clone()));
+                for (constructor, entry) in variants.chain(record) {
                     index
                         .constructors
                         .entry(format!("{module_name}.{constructor}"))
                         .or_default()
-                        .push(symbol.name.clone());
+                        .push(entry);
                 }
                 for name in [format!("{}.{}", module_name, symbol.name), symbol.name] {
                     index.symbols.entry(name).or_default().push(global.clone());

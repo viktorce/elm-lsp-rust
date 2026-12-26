@@ -736,6 +736,22 @@ test("a moved function names what packages expose, below aliases that modules sh
   assert.deepEqual(await callTool(client, "elm_diagnostics", { file_path: at("Main.elm") }), { text: "No errors or warnings", isError: false });
 });
 
+test("a moved function names a package's variant in full where its new module imports only the type of that name", async (t) => {
+  const { project, at, text } = moveProject(t, {
+    "Words.elm": ["module Words exposing (left, wordOf)", "", "import Parser.Advanced exposing (Token(..))", "", "", "wordOf : Token String -> String", "wordOf (Token word _) =", "    word", "", "", "left = 1"],
+    "Target.elm": ["module Target exposing (..)", "", "import Parser.Advanced exposing (Token)", "", "", "same : Token String -> Token String", "same token =", "    token"],
+    "Caller.elm": ["module Caller exposing (all)", "", "import Target", "import Words", "", "", "all = ( Words.wordOf, Target.same )"],
+  });
+  const elmJson = JSON.parse(readFileSync(join(project, "elm.json"), "utf-8"));
+  elmJson.dependencies.direct["elm/parser"] = "1.1.0";
+  writeFileSync(join(project, "elm.json"), JSON.stringify(elmJson));
+  const client = await connect(t, { cwd: project });
+  const moved = await callTool(client, "elm_move_function", { file_path: at("Words.elm"), name: "wordOf", target_module: at("Target.elm") });
+  assert.equal(moved.isError, false, moved.text);
+  assert.match(text("Target.elm"), /^wordOf : Token String -> String\nwordOf \(Parser\.Advanced\.Token word _\) =$/m);
+  assert.deepEqual(await callTool(client, "elm_diagnostics", { file_path: at("Main.elm") }), { text: "No errors or warnings", isError: false });
+});
+
 test("a move that leaves its module empty says how to finish it", async (t) => {
   const { project, at, text } = moveProject(t, {
     "Single.elm": ["module Single exposing (single)", "", "import Html", "", "", "{-| One. -}", "single : Int", "single =", "    1"],

@@ -807,7 +807,7 @@ impl Workspace {
     ) -> bool {
         let Some(own) = declared.get(module) else {
             if namespace == Namespace::Constructor {
-                return !self.package_types_of(module, name).is_empty();
+                return !self.package_entries_for(module, name).is_empty();
             }
             let qualified = format!("{}.{}", module, name);
             return self
@@ -863,14 +863,9 @@ impl Workspace {
             ExposingInfo::Explicit(listed) => match declared.get(&import.module_name) {
                 Some(own) => exposed_in(listed, own, namespace, name),
                 None if namespace == Namespace::Constructor => self
-                    .package_types_of(&import.module_name, name)
+                    .package_entries_for(&import.module_name, name)
                     .iter()
-                    .any(|of| {
-                        listed.iter().any(|entry| {
-                            // A record alias is its constructor, and needs no (..)
-                            entry.strip_suffix("(..)") == Some(of) || (of == name && entry == of)
-                        })
-                    }),
+                    .any(|entry| listed.contains(entry)),
                 None => exposed_in(listed, &Declared::default(), namespace, name),
             },
         }
