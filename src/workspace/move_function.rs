@@ -8,9 +8,9 @@ use tower_lsp::lsp_types::*;
 
 use super::resolve::{
     holder_of, is_default_import_module, local_binding, parts_spelling, walk, Declarations,
-    ModuleView, Occurrence, Site, CORE_VARIANTS,
+    ModuleView, NewName, Occurrence, Site, CORE_VARIANTS,
 };
-use super::{ExposingInfo, ImportInfo, Namespace, Workspace};
+use super::{default_import_infos, ExposingInfo, ImportInfo, Namespace, Workspace};
 use crate::field_inference::text;
 use crate::parser::range_of;
 
@@ -134,12 +134,10 @@ enum Unwritable {
 /// How a module names the function that moves.
 #[derive(Default)]
 struct Uses {
-    /// It calls the function bare, or lists it in an import
-    bare: bool,
+    /// Where it calls the function bare first, or lists it in an import
+    bare: Option<Range>,
     /// Its calls with a qualifier, each with the qualifier
     qualified: Vec<Range>,
-    /// A bare use of a namesake that the module declares or imports
-    namesake: Option<Range>,
 }
 
 impl Workspace {
@@ -324,24 +322,47 @@ impl Workspace {
             )));
         }
 
+        // The destination exposes the function from then on
+        let new = NewName {
+            module: target_name,
+            name: function_name,
+            namespace: Namespace::Value,
+            what: "moved function",
+            exposed: true,
+            bare_by: &|import| matches!(import.exposing, ExposingInfo::All),
+            moves_from: Some(source_name),
+        };
+        if let Some(reason) = self.new_name_conflict(&declared, &new)? {
+            return Ok(Err(reason));
+        }
+
         // The old module calls the function elsewhere. It cannot name itself with a qualifier.
         let home = self.uses_of_moved(&declared, source, source_name, function_name, &within);
-        plan.called_at_home = home.bare;
+        // There it was the module's own before it was an import's
+        if let Some(range) = home.bare {
+            if let Some(other) = self.also_given(
+                &declared,
+                source.module,
+                target_name,
+                Namespace::Value,
+                function_name,
+                None,
+            ) {
+                return Ok(Err(format!(
+                    "at {} {}",
+                    self.place(&source.module.path, &range),
+                    other
+                )));
+            }
+        }
+        plan.called_at_home = home.bare.is_some();
         let imports = &source.module.imports;
-        if home.bare && !imports.iter().any(|i| i.module_name == target_name) {
+        if home.bare.is_some() && !imports.iter().any(|i| i.module_name == target_name) {
             new_edges.push((source_name.to_string(), target_name.to_string()));
         }
 
         // The destination calls it bare from then on
         let there = self.uses_of_moved(&declared, target, source_name, function_name, &|_| false);
-        if let Some(range) = there.namesake {
-            return Ok(Err(format!(
-                "at {} {} names another {}, which the moved function would take the place of",
-                self.place(&target.module.path, &range),
-                target_name,
-                function_name
-            )));
-        }
         if !there.qualified.is_empty() {
             plan.edits.insert(
                 path_of(target),
@@ -366,20 +387,37 @@ impl Workspace {
                     && (default_imported || module.names(source_name))
             },
             |view| {
-                let uses = self.uses_of_moved(&declared, view, source_name, function_name, &|_| false);
-                if !uses.bare && uses.qualified.is_empty() {
+                let uses =
+                    self.uses_of_moved(&declared, view, source_name, function_name, &|_| false);
+                if uses.bare.is_none() && uses.qualified.is_empty() {
                     return Ok(None);
                 }
                 // The old module has the function no longer
                 let in_the_way = |module: &str| {
-                    module != source_name && self.module_may_expose(&declared, module, Namespace::Value, function_name)
+                    module != source_name
+                        && self.gives(&declared, module, Namespace::Value, function_name)
                 };
                 let Some((qualifier, lacks_import)) =
                     qualifier_in(&view.module.imports, target_name, in_the_way)
                 else {
+                    let imports = &view.module.imports;
+                    let qualifier = imports
+                        .iter()
+                        .find(|import| import.module_name == target_name)
+                        .map_or(target_name, |import| import.qualifier());
+                    let other = self.also_given(
+                        &declared,
+                        view.module,
+                        target_name,
+                        Namespace::Value,
+                        function_name,
+                        Some(qualifier),
+                    );
+                    let place = uses.bare.as_ref().or(uses.qualified.first());
                     return Err(format!(
-                        "{} names other modules by {} as well, so a call of {} through it could mean either",
-                        view.module.module_name, target_name, function_name
+                        "at {} {}",
+                        place.map_or(String::new(), |at| self.place(&view.module.path, at)),
+                        other.unwrap_or_default()
                     ));
                 };
                 let path = path_of(view);
@@ -395,8 +433,8 @@ impl Workspace {
                     .then(|| (view.module.module_name.clone(), target_name.to_string()));
                 let user = MoveUser {
                     path: path.clone(),
-                    bare: uses.bare,
-                    needs_import: lacks_import && !uses.bare,
+                    bare: uses.bare.is_some(),
+                    needs_import: lacks_import && uses.bare.is_none(),
                 };
                 Ok(Some((path, edits, edge, user)))
             },
@@ -442,6 +480,22 @@ impl Workspace {
         Ok(Ok(plan))
     }
 
+    /// Whether the module gives the name to one that goes by its qualifier, or may do so. Of a
+    /// module of the default imports only what the index has read counts.
+    fn gives(
+        &self,
+        declared: &Declarations,
+        module: &str,
+        namespace: Namespace,
+        name: &str,
+    ) -> bool {
+        if is_default_import_module(module) {
+            self.module_exposes(declared, module, namespace, name)
+        } else {
+            self.module_may_expose(declared, module, namespace, name)
+        }
+    }
+
     /// How a module names the function that moves out of `source_name`.
     /// `skip` passes over the places of the function itself.
     fn uses_of_moved(
@@ -461,21 +515,17 @@ impl Workspace {
                 return;
             }
             let resolved = self.resolve_occurrence(declared, view, &occurrence, bound);
+            if resolved != Some(source_name) {
+                return;
+            }
             match occurrence.site {
-                _ if resolved != Some(source_name) => {
-                    if occurrence.site == Site::Use
-                        && occurrence.qualifier.is_none()
-                        && resolved.is_some()
-                    {
-                        uses.namesake = Some(occurrence.range);
-                    }
-                }
                 Site::OwnModule => {}
-                Site::ImportOf(_) => uses.bare = true,
                 Site::Use if occurrence.qualifier.is_some() => {
                     uses.qualified.push(whole_name(&occurrence))
                 }
-                Site::Use => uses.bare = true,
+                Site::Use | Site::ImportOf(_) => {
+                    uses.bare.get_or_insert(occurrence.range);
+                }
             }
         };
         for part in parts_spelling(view, function_name) {
@@ -517,7 +567,7 @@ impl Workspace {
             if let Some(qualifier) = occurrence.qualifier {
                 // A module of the default imports
                 let shared = target.module.imports.iter().find(|import| {
-                    import.alias.as_ref().unwrap_or(&import.module_name) == qualifier
+                    import.qualifier() == qualifier
                         && !is_default_import_module(&import.module_name)
                         && self.module_may_expose(declared, &import.module_name, namespace, name)
                 });
@@ -563,7 +613,7 @@ impl Workspace {
         {
             return Ok((None, None));
         }
-        let in_the_way = |module: &str| self.module_may_expose(declared, module, namespace, name);
+        let in_the_way = |module: &str| self.gives(declared, module, namespace, name);
         let Some((qualifier, lacks_import)) =
             qualifier_in(&target.module.imports, module, in_the_way)
         else {
@@ -749,23 +799,18 @@ fn qualifier_in(
     module: &str,
     in_the_way: impl Fn(&str) -> bool,
 ) -> Option<(String, bool)> {
-    let qualifier_of = |import: &ImportInfo| {
-        import
-            .alias
-            .clone()
-            .unwrap_or_else(|| import.module_name.clone())
-    };
+    let defaults = default_import_infos();
     let shared = |qualifier: &str| {
-        imports.iter().any(|import| {
+        imports.iter().chain(&defaults).any(|import| {
             import.module_name != module
-                && qualifier_of(import) == qualifier
+                && import.qualifier() == qualifier
                 && in_the_way(&import.module_name)
         })
     };
     let own: Vec<String> = imports
         .iter()
         .filter(|import| import.module_name == module)
-        .map(qualifier_of)
+        .map(|import| import.qualifier().to_string())
         .collect();
     if !own.is_empty() {
         return own
@@ -951,7 +996,7 @@ mod tests {
             ("Other.elm", other),
         ]);
         let refused = plan(&dir, &workspace, "Label.elm", "label", "Text.elm").unwrap_err();
-        assert_eq!(refused, "at src/Text.elm:8 Text names another label, which the moved function would take the place of");
+        assert_eq!(refused, "at src/Text.elm:8 label names something else, which the moved function would take the place of");
 
         // A qualifier that the new module gives another module as well
         let shared = TEXT.replace(

@@ -486,6 +486,14 @@ pub struct ImportInfo {
     pub exposing: ExposingInfo,
 }
 
+impl ImportInfo {
+    /// What the importing module writes in front of a name of this import. An alias
+    /// replaces the module's own name.
+    fn qualifier(&self) -> &str {
+        self.alias.as_ref().unwrap_or(&self.module_name)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum ExposingInfo {
     All,

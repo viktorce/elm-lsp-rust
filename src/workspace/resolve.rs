@@ -277,6 +277,13 @@ pub(super) struct Occurrence<'s> {
     pub(super) site: Site<'s>,
 }
 
+impl Occurrence<'_> {
+    /// Whether a local binding holds the name, which only a bare value can have
+    pub(super) fn is_local(&self, bound: &[&str]) -> bool {
+        self.namespace == Namespace::Value && self.qualifier.is_none() && bound.contains(&self.name)
+    }
+}
+
 /// A qualified or unqualified name: the qualifier, if any, and the last part.
 pub(super) fn split_qid<'s>(
     qid: tree_sitter::Node<'s>,
@@ -553,10 +560,27 @@ struct Findings {
     /// The uses of the target that are written without a qualifier, each with
     /// the local bindings in force there
     unqualified: Vec<(Range, Vec<String>)>,
+    /// The uses of the target that are written with a qualifier, each with it
+    qualified: Vec<(Range, String)>,
     /// Every place that names the target
     uses: Vec<Range>,
-    /// Unqualified uses of the new name that no local binding holds
-    new_name_uses: Vec<Range>,
+    /// Uses of the new name that no local binding holds, each with its qualifier
+    new_name_uses: Vec<(Range, Option<String>)>,
+}
+
+/// A top-level name that a module is to declare
+pub(super) struct NewName<'a> {
+    pub(super) module: &'a str,
+    pub(super) name: &'a str,
+    pub(super) namespace: Namespace,
+    /// What a refusal calls it
+    pub(super) what: &'a str,
+    /// Whether the module lets it out
+    pub(super) exposed: bool,
+    /// Whether an import of the module brings it in bare
+    pub(super) bare_by: &'a (dyn Fn(&ImportInfo) -> bool + Sync),
+    /// The module that has it now, whose uses go along
+    pub(super) moves_from: Option<&'a str>,
 }
 
 /// One module as the resolver sees it, with the syntax tree and the text that
@@ -715,6 +739,10 @@ impl Workspace {
                 candidates.push((module, uri, source));
             }
         }
+        // What the last request read stays for the next one
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
         candidates.sort_by(|a, b| a.0.path.cmp(&b.0.path));
         let keep = candidates.len() <= SPELLING_MODULES_KEPT;
         let kept = match self.spelling.lock() {
@@ -869,10 +897,7 @@ impl Workspace {
             // imports can share an alias, and then the one that exposes the
             // name is meant. One of the default imports can share it too, as
             // `List` with `import List.Extra as List`.
-            let goes_by = |import: &&ImportInfo| match &import.alias {
-                Some(alias) => alias == qualifier,
-                None => import.module_name == qualifier,
-            };
+            let goes_by = |import: &&ImportInfo| import.qualifier() == qualifier;
             let exposes = |import: &&ImportInfo| {
                 self.module_exposes(
                     declared,
@@ -899,7 +924,7 @@ impl Workspace {
                 }
             };
         }
-        if occurrence.namespace == Namespace::Value && bound.contains(&occurrence.name) {
+        if occurrence.is_local(bound) {
             return None;
         }
         // A top-level declaration takes precedence over what imports expose
@@ -1126,6 +1151,8 @@ impl Workspace {
             Namespace::Type => "type",
             Namespace::Constructor => "variant",
         };
+        let target_is_exposed =
+            self.module_exposes(declared, target.module, target.namespace, target.name);
         for (module_name, _, found, home_shadow) in scanned {
             let Some(module) = self.modules.get(module_name) else {
                 continue;
@@ -1172,18 +1199,27 @@ impl Workspace {
                         module.module_name
                     ));
                 }
-                let other = module.imports.iter().find(|import| {
-                    import.module_name != target.module
-                        && self.import_exposes(declared, import, target.namespace, new_name)
-                });
-                if let Some(other) = other {
-                    return Some(format!(
-                        "at {} {} would also be the {} that the import of {} exposes",
-                        self.place(&module.path, range),
-                        new_name,
-                        new_name,
-                        other.module_name
-                    ));
+                if let Some(other) = self.also_given(
+                    declared,
+                    module,
+                    target.module,
+                    target.namespace,
+                    new_name,
+                    None,
+                ) {
+                    return Some(format!("at {} {}", self.place(&module.path, range), other));
+                }
+            }
+            for (range, qualifier) in &found.qualified {
+                if let Some(other) = self.also_given(
+                    declared,
+                    module,
+                    target.module,
+                    target.namespace,
+                    new_name,
+                    Some(qualifier),
+                ) {
+                    return Some(format!("at {} {}", self.place(&module.path, range), other));
                 }
             }
             // Where the renamed target is visible unqualified, a use of the new
@@ -1195,7 +1231,8 @@ impl Workspace {
                         && self.import_exposes(declared, import, target.namespace, target.name)
                 });
             if sees_target && (is_home || !declares_new_name) {
-                if let Some(range) = found.new_name_uses.first() {
+                let bare = found.new_name_uses.iter().find(|(_, of)| of.is_none());
+                if let Some((range, _)) = bare {
                     return Some(format!(
                         "at {} {} names something else, which the renamed {} would take the place of",
                         self.place(&module.path, range),
@@ -1204,8 +1241,187 @@ impl Workspace {
                     ));
                 }
             }
+            for (range, qualifier) in &found.new_name_uses {
+                let Some(qualifier) = qualifier.as_deref().filter(|_| target_is_exposed) else {
+                    continue;
+                };
+                if self.becomes_ambiguous(
+                    declared,
+                    module,
+                    target.module,
+                    target.namespace,
+                    new_name,
+                    qualifier,
+                ) {
+                    return Some(format!(
+                        "at {} {}.{} names something else, and would be the renamed {} as well",
+                        self.place(&module.path, range),
+                        qualifier,
+                        new_name,
+                        what
+                    ));
+                }
+            }
         }
         None
+    }
+
+    /// What `name`, written with the qualifier or bare, would mean in `module` beside the
+    /// name that `home` is to expose: the compiler takes a name that two imports give for
+    /// ambiguous
+    pub(super) fn also_given(
+        &self,
+        declared: &Declarations,
+        module: &ElmModule,
+        home: &str,
+        namespace: Namespace,
+        name: &str,
+        qualifier: Option<&str>,
+    ) -> Option<String> {
+        let gives = |import: &&ImportInfo| {
+            import.module_name != home
+                && match qualifier {
+                    Some(qualifier) => import.qualifier() == qualifier,
+                    None => self.import_exposes(declared, import, namespace, name),
+                }
+        };
+        let defaults = super::default_import_infos();
+        let other = module
+            .imports
+            .iter()
+            .filter(gives)
+            .find(|import| self.module_may_expose(declared, &import.module_name, namespace, name))
+            .or_else(|| {
+                defaults.iter().filter(gives).find(|import| {
+                    self.module_exposes(declared, &import.module_name, namespace, name)
+                })
+            });
+        let source = match other {
+            Some(import) => format!("the import of {} exposes", import.module_name),
+            // Where the index has not read the core library
+            None if qualifier.is_none() && super::is_core_default_name(name, namespace) => {
+                "Elm's default imports expose".to_string()
+            }
+            None => return None,
+        };
+        let written = match qualifier {
+            Some(qualifier) => format!("{}.{}", qualifier, name),
+            None => name.to_string(),
+        };
+        Some(format!(
+            "{} would also be the {} that {}",
+            written, name, source
+        ))
+    }
+
+    /// Whether `qualifier.name`, which `module` writes already for something else, would name
+    /// something of `home` too once that exposes the name: both go by the qualifier there
+    fn becomes_ambiguous(
+        &self,
+        declared: &Declarations,
+        module: &ElmModule,
+        home: &str,
+        namespace: Namespace,
+        name: &str,
+        qualifier: &str,
+    ) -> bool {
+        let defaults = super::default_import_infos();
+        let goes_by = |import: &&ImportInfo| import.qualifier() == qualifier;
+        let is_home = |import: &ImportInfo| import.module_name == home;
+        module.imports.iter().filter(goes_by).any(is_home)
+            && module
+                .imports
+                .iter()
+                .chain(&defaults)
+                .filter(goes_by)
+                .any(|import| {
+                    !is_home(import)
+                        && self.module_may_expose(declared, &import.module_name, namespace, name)
+                })
+    }
+
+    /// Why `new` cannot come to stand in its module: a module writes the name already for
+    /// something else, which it would no longer mean, or not alone. A use that means nothing
+    /// yet, as one written ahead of the declaration, is no reason.
+    pub(super) fn new_name_conflict(
+        &self,
+        declared: &Declarations,
+        new: &NewName,
+    ) -> anyhow::Result<Option<String>> {
+        let found = self.map_modules_spelling(
+            &[new.name],
+            |module| module.names(new.module),
+            |view| {
+                let module = view.module;
+                let is_home = module.module_name == new.module;
+                let declares_it = declared
+                    .get(&module.module_name)
+                    .is_some_and(|own| own.has(new.namespace, new.name));
+                let sees_bare = is_home
+                    || (!declares_it
+                        && module.imports.iter().any(|import| {
+                            import.module_name == new.module && (new.bare_by)(import)
+                        }));
+                let mut reason = None;
+                let mut visit = |occurrence: Occurrence, bound: &[&str]| {
+                    if reason.is_some()
+                        || occurrence.namespace != new.namespace
+                        || occurrence.name != new.name
+                        || occurrence.site != Site::Use
+                        || occurrence.is_local(bound)
+                    {
+                        return;
+                    }
+                    let resolved = self.resolve_occurrence(declared, view, &occurrence, bound);
+                    if new.moves_from.is_some() && resolved == new.moves_from {
+                        return;
+                    }
+                    let (written, taken) = match occurrence.qualifier {
+                        Some(qualifier) => (
+                            format!("{}.{}", qualifier, new.name),
+                            new.exposed
+                                && self.becomes_ambiguous(
+                                    declared,
+                                    module,
+                                    new.module,
+                                    new.namespace,
+                                    new.name,
+                                    qualifier,
+                                ),
+                        ),
+                        None => (
+                            new.name.to_string(),
+                            sees_bare
+                                && (resolved.is_some()
+                                    || super::is_core_default_name(new.name, new.namespace)),
+                        ),
+                    };
+                    if taken {
+                        let (before, after) = if is_home {
+                            ("which the", "would take the place of")
+                        } else {
+                            ("and would be the", "as well")
+                        };
+                        reason = Some(format!(
+                            "at {} {} names something else, {} {} {}",
+                            self.place(&module.path, &occurrence.range),
+                            written,
+                            before,
+                            new.what,
+                            after
+                        ));
+                    }
+                };
+                walk(
+                    view.tree.root_node(),
+                    &view.source,
+                    &mut Vec::new(),
+                    &mut visit,
+                );
+                reason
+            },
+        )?;
+        Ok(found.into_iter().flatten().next())
     }
 
     fn resolve_target_in_one(
@@ -1221,12 +1437,11 @@ impl Workspace {
                 return;
             }
             if occurrence.name == new_name
-                && occurrence.qualifier.is_none()
                 && occurrence.site == Site::Use
-                && !(occurrence.namespace == Namespace::Value
-                    && bound.contains(&occurrence.name))
+                && !occurrence.is_local(bound)
             {
-                found.new_name_uses.push(occurrence.range);
+                let qualifier = occurrence.qualifier.map(str::to_string);
+                found.new_name_uses.push((occurrence.range, qualifier));
             }
             if occurrence.name != target.name {
                 return;
@@ -1234,11 +1449,15 @@ impl Workspace {
             if self.resolve_occurrence(declared, view, &occurrence, bound) != Some(target.module) {
                 return;
             }
-            if occurrence.qualifier.is_none() && occurrence.site == Site::Use {
-                found.unqualified.push((
+            match occurrence.qualifier {
+                Some(qualifier) => found
+                    .qualified
+                    .push((occurrence.range, qualifier.to_string())),
+                None if occurrence.site == Site::Use => found.unqualified.push((
                     occurrence.range,
                     bound.iter().map(|name| name.to_string()).collect(),
-                ));
+                )),
+                None => {}
             }
             found.uses.push(occurrence.range);
         };
