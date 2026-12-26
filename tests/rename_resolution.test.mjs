@@ -257,6 +257,46 @@ test("a name that its file does not declare is told with the files that do", asy
   assert.deepEqual(textsOf(project, KINDS), asTexts(KINDS));
 });
 
+test("a type that says nothing about the renamed name does not stop the rename", async (t) => {
+  const project = projectWith(t, KINDS);
+  const client = await connect(t, { cwd: project });
+  const file = join(project, "src/Shapes.elm");
+  const renames = [
+    { old_name: "Kind", new_name: "Sort", kind: "type", type: "type" },
+    { old_name: "area", new_name: "size", kind: "function", type: "Shapes" },
+    { old_name: "Flat", new_name: "Even", kind: "variant", type: "variant" },
+  ];
+  for (const args of renames) {
+    const result = await callTool(client, "elm_rename", { file, ...args });
+    assert.equal(result.isError, false, result.text);
+  }
+  const text = textsOf(project, KINDS)["src/Shapes.elm"];
+  for (const declared of [/^type Sort$/m, /\| Even$/m, /^size shape/m]) assert.match(text, declared);
+  await assertCompiles(client, project, "src/Main.elm");
+
+  // A type that could hold the name is taken at its word, and the refusal says where the name is
+  const refused = await callTool(client, "elm_rename", { file, old_name: "Even", new_name: "Level", kind: "variant", type: "Shape" });
+  assert.equal(refused.isError, true);
+  assert.match(refused.text, /^Could not find declaration of 'Even' in 'Shape' in .*Shapes\.elm\. The file declares it at \(0-indexed\): line=\d+ char=\d+ \(variant in Sort\)\. Correct type, or leave it out\.$/);
+  assert.equal(textsOf(project, KINDS)["src/Shapes.elm"], text);
+});
+
+test("a line and a column may arrive as strings", async (t) => {
+  const project = projectWith(t, KINDS);
+  const client = await connect(t, { cwd: project });
+  const file = join(project, "src/Shapes.elm");
+  const line = KINDS["src/Shapes.elm"].findIndex((each) => each.startsWith("area shape"));
+  const renamed = await callTool(client, "elm_rename", { file, old_name: "area", new_name: "size", kind: "function", line: String(line), char: "0" });
+  assert.equal(renamed.isError, false, renamed.text);
+  const found = await callTool(client, "elm_query", { action: "definition", params: { file, line: String(line), char: "0" } });
+  assert.equal(found.isError, false, found.text);
+  await assertCompiles(client, project, "src/Main.elm");
+
+  const refused = await callTool(client, "elm_rename", { file, old_name: "size", new_name: "area", kind: "function", line: "first" });
+  assert.equal(refused.isError, true);
+  assert.match(refused.text, /expected number, received string/);
+});
+
 test("a function rename leaves a local variable of the function's name as it is", async (t) => {
   const project = projectWith(t, GREETING);
   const client = await connect(t, { cwd: project });

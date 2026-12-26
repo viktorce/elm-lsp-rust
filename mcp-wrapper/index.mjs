@@ -249,8 +249,21 @@ function adjustExplicitPosition(filePath, line, character, symbol, toolName) {
   return { line, character, needsScan: false };
 }
 
-async function resolveWithAstLocate(toolName, mapped, symbol, container) {
+// The type whose variant or field is meant. A function or a type is declared in no type, so a
+// `type` given with one says nothing, and neither does one that repeats the kind ("type": "type").
+function containerOf({ type, type_name }, kinds) {
+  const given = type ?? type_name;
+  const name = typeof given === "string" ? given.trim() : "";
+  if (name === "" || RENAME_KINDS.has(name)) return undefined;
+  return kinds.includes("variant") || kinds.includes("field") ? name : undefined;
+}
+
+const describeMatches = (matches) =>
+  matches.map((m) => `line=${m.line} char=${m.character} (${m.container ? `${m.kind} in ${m.container}` : m.kind})`).join(", ");
+
+async function resolveWithAstLocate(toolName, mapped, symbol, params) {
   const kinds = LOCATE_INFO[toolName].kinds(symbol);
+  const container = containerOf(params, kinds);
   const located = await locateDeclarations(mapped.file_path, symbol, kinds, container);
   if (!located) {
     throw new ToolError(`Could not parse ${mapped.file_path} to locate '${symbol}'. Pass 0-indexed line explicitly.`);
@@ -270,12 +283,16 @@ async function resolveWithAstLocate(toolName, mapped, symbol, container) {
         : kindNames.length > 1
           ? `Pass kind (${kindNames.map((k) => `"${k}"`).join(" or ")})`
           : "Pass exact 0-indexed line and char";
-    const choices = matches
-      .map((m) => `line=${m.line} char=${m.character} (${m.container ? `${m.kind} in ${m.container}` : m.kind})`)
-      .join(", ");
-    throw new ToolError(`Multiple declarations of '${symbol}' in ${mapped.file_path} (0-indexed): ${choices}. ${hint}.`);
+    throw new ToolError(`Multiple declarations of '${symbol}' in ${mapped.file_path} (0-indexed): ${describeMatches(matches)}. ${hint}.`);
   }
   const scope = container ? ` in '${container}'` : "";
+  const outside = container ? ((await locateDeclarations(mapped.file_path, symbol, kinds))?.matches ?? []) : [];
+  if (outside.length > 0) {
+    throw new ToolError(
+      `Could not find declaration of '${symbol}'${scope} in ${mapped.file_path}. ` +
+        `The file declares it at (0-indexed): ${describeMatches(outside)}. Correct type, or leave it out.`
+    );
+  }
   // A few of them: a name such as view is declared by many files
   const others = elsewhere.length > 5 ? [...elsewhere.slice(0, 5), `${elsewhere.length - 5} more`] : elsewhere;
   const hint = others.length > 0 ? `It is declared in ${others.join(", ")}: call the tool on that file` : "Pass 0-indexed line explicitly";
@@ -339,6 +356,10 @@ const PARAM_ALIASES = {
   field_name: ["field_name", "name"],
 };
 
+// The listed schemas do not declare `line` and `char`, so an agent may send "26" for 26.
+const asNumber = (field, value) =>
+  typeof value === "string" && /^\d+$/.test(value) && !field.safeParse(value).success ? Number(value) : value;
+
 // Map short canonical params (and legacy aliases) to the exact keys declared on tool.input.
 function mapToolArgs(tool, p) {
   const out = {};
@@ -346,7 +367,7 @@ function mapToolArgs(tool, p) {
     const sources = PARAM_ALIASES[key] || [key];
     for (const src of sources) {
       if (p[src] !== undefined) {
-        out[key] = p[src];
+        out[key] = asNumber(tool.input[key], p[src]);
         break;
       }
     }
@@ -504,12 +525,10 @@ function createMcpServer({ readOnly }) {
 
       let call;
       if (needsScan) {
-        const rawContainer = p.type ?? p.type_name;
-        const container = typeof rawContainer === "string" && rawContainer.trim() ? rawContainer.trim() : undefined;
         call = runInTurn(
           {
             run: async () => {
-              await resolveWithAstLocate(tool.name, mapped, symbol, container);
+              await resolveWithAstLocate(tool.name, mapped, symbol, p);
               return tool.run(validateArgs(tool.name, schema, mapped));
             },
           },
