@@ -1267,6 +1267,40 @@ pub fn scan_elm_decls(source: &str) -> Option<ScannedDecls> {
     Some(out)
 }
 
+/// The text with blank lines for the top-level declarations that `keep` turns
+/// down, so that every kept line stays where it is. A type annotation goes with
+/// its value. `None` where nothing can go or the scanner cannot tell.
+pub(crate) fn keep_declarations(source: &str, keep: impl Fn(&str) -> bool) -> Option<String> {
+    let decls = scan_elm_decls(source)?;
+    let mut kept = String::with_capacity(source.len());
+    let mut copied = 0;
+    for group in decls
+        .entries
+        .chunk_by(|first, next| first.kind == DeclKind::TypeAnnotation && first.name == next.name)
+    {
+        let (start, end) = (
+            group[0].span.start_byte,
+            group[group.len() - 1].span.end_byte,
+        );
+        if keep(&source[start..end]) {
+            continue;
+        }
+        kept.push_str(&source[copied..start]);
+        kept.extend(
+            source[start..end]
+                .bytes()
+                .filter(|byte| *byte == b'\n')
+                .map(char::from),
+        );
+        copied = end;
+    }
+    if copied == 0 {
+        return None;
+    }
+    kept.push_str(&source[copied..]);
+    Some(kept)
+}
+
 /// Fast-scan an Elm file for its module header, imports, exposing list, and
 /// top-level symbols. Returns `None` if anything looks malformed or outside
 /// the scanner's subset so the caller can fall back to `ElmParser::parse`.

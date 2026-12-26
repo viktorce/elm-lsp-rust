@@ -20,10 +20,11 @@
 //! rename refuses rather than guess.
 
 use std::borrow::Cow;
-use std::cell::{Cell, OnceCell};
+use std::cell::OnceCell;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use tower_lsp::lsp_types::{Position, Range, Url};
@@ -36,7 +37,7 @@ use crate::elm_scan::{
 use crate::fxhash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use crate::parser::{child_of_kind, is_closed_record_alias, ElmParser, TreeCache};
 
-type Name = Rc<str>;
+type Name = Arc<str>;
 
 #[cfg(test)]
 thread_local! {
@@ -89,12 +90,70 @@ pub fn field_name_at<'a>(node: Node, source: &'a str) -> Option<&'a str> {
     is_field.then(|| &source[node.byte_range()])
 }
 
-/// Cached stripped signature text and module path listings of Elm package modules across calls.
-/// Keeps no `tree_sitter::Tree` in memory between calls.
+/// What the inference keeps between calls of the texts it read: the stripped
+/// signature text of the package modules and where they lie, and what each
+/// module, of a package or of the project, declares.
+/// Its size is held below `MODULE_CACHE_MAX_BYTES`.
 #[derive(Default)]
-pub struct PackageCache {
-    files: Mutex<HashMap<PathBuf, Arc<String>>>,
+pub struct ModuleCache {
+    packages: Mutex<HashMap<PathBuf, PackageText>>,
     dir_index: Mutex<HashMap<PathBuf, Vec<(String, PathBuf)>>>,
+    project: Mutex<ProjectFacts>,
+}
+
+/// The facts of the project's modules by uri, each with the text they are of
+type ProjectFacts = HashMap<String, (Arc<str>, Arc<ModuleFacts>)>;
+
+/// The stripped text of a package's module and what it tells
+#[derive(Clone)]
+struct PackageText {
+    text: Arc<str>,
+    facts: Arc<ModuleFacts>,
+}
+
+/// The room, in bytes, that the facts of all modules may take between calls
+const MODULE_CACHE_MAX_BYTES: usize = 24 * 1024 * 1024;
+
+impl ModuleCache {
+    /// The facts of a module of the project, as they were kept of this text
+    fn facts_of(&self, uri: &str, source: &Arc<str>) -> Option<Arc<ModuleFacts>> {
+        let project = self.project.lock().ok()?;
+        let (text, facts) = project.get(uri)?;
+        Arc::ptr_eq(text, source).then(|| Arc::clone(facts))
+    }
+
+    fn keep_facts(&self, uri: &str, source: &Arc<str>, facts: &Arc<ModuleFacts>) {
+        if let Ok(mut project) = self.project.lock() {
+            project.insert(uri.to_string(), (Arc::clone(source), Arc::clone(facts)));
+        }
+    }
+
+    /// Let go of the facts of texts that are no text of the project any more,
+    /// and of all where they take too much room
+    fn trim(&self, modules: &[SourceModule]) {
+        let (Ok(mut project), Ok(mut packages)) = (self.project.lock(), self.packages.lock())
+        else {
+            return;
+        };
+        let current = |uri: &str, text: &Arc<str>| {
+            modules.iter().any(|module| {
+                module.uri == uri && module.source_arc.is_some_and(|arc| Arc::ptr_eq(arc, text))
+            })
+        };
+        if project.len() > modules.len() {
+            project.retain(|uri, (text, _)| current(uri, text));
+        }
+        let of_packages = packages.values().map(|package| &package.facts);
+        let all = project.values().map(|(_, facts)| facts).chain(of_packages);
+        let size: usize = all.map(|facts| facts.size()).sum();
+        if size <= MODULE_CACHE_MAX_BYTES {
+            return;
+        }
+        project.clear();
+        for package in packages.values_mut() {
+            package.facts = Arc::default();
+        }
+    }
 }
 
 /// The uses of a field that removing it from its record changes
@@ -116,7 +175,7 @@ pub struct FieldRemoval {
 pub fn rename_field(
     modules: &[SourceModule],
     package_dirs: &[PathBuf],
-    cache: Option<&PackageCache>,
+    cache: Option<&ModuleCache>,
     tree_cache: Option<&Mutex<TreeCache>>,
     uri: &str,
     at: tree_sitter::Point,
@@ -142,7 +201,7 @@ pub fn rename_field(
 pub fn field_references(
     modules: &[SourceModule],
     package_dirs: &[PathBuf],
-    cache: Option<&PackageCache>,
+    cache: Option<&ModuleCache>,
     tree_cache: Option<&Mutex<TreeCache>>,
     uri: &str,
     at: tree_sitter::Point,
@@ -166,7 +225,7 @@ pub fn field_references(
 pub fn field_definition(
     modules: &[SourceModule],
     package_dirs: &[PathBuf],
-    cache: Option<&PackageCache>,
+    cache: Option<&ModuleCache>,
     tree_cache: Option<&Mutex<TreeCache>>,
     uri: &str,
     at: tree_sitter::Point,
@@ -191,7 +250,7 @@ pub fn field_definition(
 pub fn remove_field(
     modules: &[SourceModule],
     package_dirs: &[PathBuf],
-    cache: Option<&PackageCache>,
+    cache: Option<&ModuleCache>,
     tree_cache: Option<&Mutex<TreeCache>>,
     uri: &str,
     at: tree_sitter::Point,
@@ -226,7 +285,7 @@ enum RunMode {
 fn infer_field<T: Send>(
     modules: &[SourceModule],
     package_dirs: &[PathBuf],
-    cache: Option<&PackageCache>,
+    cache: Option<&ModuleCache>,
     tree_cache: Option<&Mutex<TreeCache>>,
     uri: &str,
     at: tree_sitter::Point,
@@ -281,6 +340,9 @@ fn infer_field<T: Send>(
             })
             .map(|handle| handle.join())
     });
+    if let Some(cache) = cache {
+        cache.trim(modules);
+    }
     Some(match result {
         Ok(Ok(plan)) => plan,
         _ => Err(format!(
@@ -859,14 +921,11 @@ pub(crate) fn parse_decl_span(
 /// does not read its whole text again. A name spells itself in a text where
 /// `contains_ident` finds it, and these lists answer that for any name made
 /// of such characters alone.
-struct Words<'t> {
-    source: &'t str,
+struct Words {
     /// The words of the whole text, sorted, each once
     all: Vec<Span>,
-    /// The top-level declarations, in the order of the text
-    declarations: Vec<DeclEntry>,
-    /// Each word of each declaration with the place of the declaration in
-    /// `declarations`, sorted, each pair once
+    /// Each word of each top-level declaration with the place of the
+    /// declaration among those of the module, sorted, each pair once
     by_word: Vec<(Span, u32)>,
 }
 
@@ -877,8 +936,8 @@ struct Span {
     end: u32,
 }
 
-impl<'t> Words<'t> {
-    fn read(source: &'t str, declarations: Vec<DeclEntry>) -> Self {
+impl Words {
+    fn read(source: &str, declarations: &[DeclEntry]) -> Self {
         // The whole text, and the declarations, which make up most of it
         count_work!("text read", 2 * source.len());
         // Sorted as words, which compares faster than places in the text,
@@ -907,40 +966,38 @@ impl<'t> Words<'t> {
         all.sort_unstable();
         all.dedup();
         let all = all.into_iter().map(span).collect();
-        Words {
-            source,
-            all,
-            declarations,
-            by_word,
-        }
+        Words { all, by_word }
     }
 
-    fn word(&self, at: Span) -> &'t str {
-        &self.source[at.start as usize..at.end as usize]
-    }
-
-    fn has(&self, word: &str) -> bool {
+    fn has(&self, source: &str, word: &str) -> bool {
         count_work!("word lookup", 1);
         self.all
-            .binary_search_by(|at| self.word(*at).cmp(word))
+            .binary_search_by(|at| at.of(source).cmp(word))
             .is_ok()
     }
 
     /// The words of the whole text, sorted, each once
-    fn all(&self) -> impl Iterator<Item = &'t str> + '_ {
-        self.all.iter().map(|at| self.word(*at))
+    fn all<'s>(&'s self, source: &'s str) -> impl Iterator<Item = &'s str> {
+        self.all.iter().map(|at| at.of(source))
     }
 
-    /// The declarations that spell the word, in the order of the text
-    fn declarations_spelling(&self, word: &str) -> Vec<DeclEntry> {
-        let first = self
-            .by_word
-            .partition_point(|(at, _)| self.word(*at) < word);
+    /// The places of the declarations that spell the word, in the order of the text
+    fn declarations_spelling<'s>(
+        &'s self,
+        source: &'s str,
+        word: &'s str,
+    ) -> impl Iterator<Item = usize> + 's {
+        let first = self.by_word.partition_point(|(at, _)| at.of(source) < word);
         self.by_word[first..]
             .iter()
-            .take_while(|(at, _)| self.word(*at) == word)
-            .map(|&(_, index)| self.declarations[index as usize].clone())
-            .collect()
+            .take_while(move |(at, _)| at.of(source) == word)
+            .map(|&(_, index)| index as usize)
+    }
+}
+
+impl Span {
+    fn of(self, source: &str) -> &str {
+        &source[self.start as usize..self.end as usize]
     }
 }
 
@@ -985,6 +1042,46 @@ struct ModuleHeader {
     imports: Vec<Import>,
 }
 
+/// What the text of a module tells by itself. It holds for as long as the
+/// text is the same, so the `ModuleCache` keeps it between calls.
+#[derive(Default)]
+struct ModuleFacts {
+    /// The name of the module and its header, which no text that has no
+    /// module line gives
+    header: OnceLock<Option<(Name, ModuleHeader)>>,
+    /// Lazily populated top-level declaration spans (no retained syntax trees)
+    body: OnceLock<ModuleBody>,
+    /// The words of the text, gathered once the text has been read for
+    /// names often enough
+    words: OnceLock<Words>,
+    /// How many times the text has been read for a name
+    reads: AtomicU32,
+}
+
+impl ModuleFacts {
+    fn header(&self, source: &str) -> Option<&(Name, ModuleHeader)> {
+        self.header
+            .get_or_init(|| {
+                if let Some(scanned) = scan_elm_header(source) {
+                    return Some(header_from_scanned(scanned));
+                }
+                let tree = ElmParser::new().parse(source)?;
+                read_header_from_root(tree.root_node(), source)
+            })
+            .as_ref()
+    }
+
+    /// About how many bytes the facts take
+    fn size(&self) -> usize {
+        // A name is entered two or three times, each time in a table
+        let body = self.body.get().map_or(0, |body| 400 * body.entries.len());
+        let words = self.words.get().map_or(0, |words| {
+            std::mem::size_of_val(&words.all[..]) + std::mem::size_of_val(&words.by_word[..])
+        });
+        std::mem::size_of::<Self>() + body + words
+    }
+}
+
 struct Module<'t> {
     name: Name,
     /// The uri of a module of the project, `None` for one of a package
@@ -993,16 +1090,10 @@ struct Module<'t> {
     package: Option<usize>,
     source_kind: ModuleSource<'t>,
     store: &'t LazyStore<'t>,
-    /// Module exposing list and imports, populated without tree-sitter for project modules
-    /// and lazily on first access for package modules.
-    header: OnceCell<ModuleHeader>,
-    /// Lazily populated top-level declaration spans (no retained syntax trees)
-    body: OnceCell<ModuleBody>,
-    /// The words of the text, gathered once the text has been read for
-    /// names often enough
-    words: OnceCell<Words<'t>>,
-    /// How many times the text has been read for a name
-    reads: Cell<u32>,
+    /// What the text tells, looked up on first access for package modules
+    facts: OnceCell<Arc<ModuleFacts>>,
+    /// The module that each of the imports names, `None` for one that is not there
+    imported: OnceCell<Vec<Option<usize>>>,
 }
 
 pub(crate) fn text<'s>(node: Node, source: &'s str) -> &'s str {
@@ -1358,24 +1449,26 @@ impl<'t> Module<'t> {
         source_arc: Option<&'t Arc<str>>,
         store: &'t LazyStore<'t>,
     ) -> Option<Self> {
-        let (name, header) = if let Some(scanned) = scan_elm_header(source) {
-            header_from_scanned(scanned)
-        } else {
-            let tree = ElmParser::new().parse(source)?;
-            read_header_from_root(tree.root_node(), source)?
-        };
-        let header_cell = OnceCell::new();
-        let _ = header_cell.set(header);
+        let kept = store
+            .cache
+            .zip(source_arc)
+            .and_then(|(cache, arc)| cache.facts_of(uri, arc));
+        let facts = kept.unwrap_or_else(|| {
+            let facts = Arc::default();
+            if let Some((cache, arc)) = store.cache.zip(source_arc) {
+                cache.keep_facts(uri, arc, &facts);
+            }
+            facts
+        });
+        let name = facts.header(source)?.0.clone();
         Some(Module {
             name,
             uri: Some(uri),
             package: None,
             source_kind: ModuleSource::Project { source, source_arc },
             store,
-            header: header_cell,
-            body: OnceCell::new(),
-            words: OnceCell::new(),
-            reads: Cell::new(0),
+            facts: OnceCell::from(facts),
+            imported: OnceCell::new(),
         })
     }
 
@@ -1387,10 +1480,8 @@ impl<'t> Module<'t> {
             package: Some(package),
             source_kind: ModuleSource::Package { idx },
             store,
-            header: OnceCell::new(),
-            body: OnceCell::new(),
-            words: OnceCell::new(),
-            reads: Cell::new(0),
+            facts: OnceCell::new(),
+            imported: OnceCell::new(),
         }
     }
 
@@ -1413,22 +1504,26 @@ impl<'t> Module<'t> {
         }
     }
 
+    fn facts(&self) -> &ModuleFacts {
+        self.facts.get_or_init(|| match self.source_kind {
+            ModuleSource::Project { .. } => Arc::default(),
+            ModuleSource::Package { idx } => self
+                .store
+                .package_text(idx)
+                .map(|package| Arc::clone(&package.facts))
+                .unwrap_or_default(),
+        })
+    }
+
     fn header(&self) -> &ModuleHeader {
-        self.header.get_or_init(|| {
-            let source = self.source();
-            if let Some(scanned) = scan_elm_header(source) {
-                return header_from_scanned(scanned).1;
-            }
-            if let Some(tree) = ElmParser::new().parse(source) {
-                if let Some((_, header)) = read_header_from_root(tree.root_node(), source) {
-                    return header;
-                }
-            }
-            ModuleHeader {
+        static WITHOUT_A_MODULE_LINE: OnceLock<ModuleHeader> = OnceLock::new();
+        match self.facts().header(self.source()) {
+            Some((_, header)) => header,
+            None => WITHOUT_A_MODULE_LINE.get_or_init(|| ModuleHeader {
                 exposing: Exposing::Some(Exposed::default()),
                 imports: default_imports(),
-            }
-        })
+            }),
+        }
     }
 
     #[inline]
@@ -1443,24 +1538,25 @@ impl<'t> Module<'t> {
 
     /// The words of the module's text, once it has been read for names
     /// `READS_BEFORE_WORDS` times, for a name that is a word
-    fn words_for(&self, name: &str) -> Option<&Words<'t>> {
+    fn words_for(&self, name: &str) -> Option<&Words> {
         if !is_word(name) {
             return None;
         }
-        if let Some(words) = self.words.get() {
+        let facts = self.facts();
+        if let Some(words) = facts.words.get() {
             return Some(words);
         }
-        if self.reads.get() < READS_BEFORE_WORDS {
-            self.reads.set(self.reads.get() + 1);
+        if facts.reads.fetch_add(1, Ordering::Relaxed) < READS_BEFORE_WORDS {
             return None;
         }
         Some(self.words_now())
     }
 
     /// The words of the module's text, gathered now if they were not yet
-    fn words_now(&self) -> &Words<'t> {
-        self.words
-            .get_or_init(|| Words::read(self.source(), self.body().entries.clone()))
+    fn words_now(&self) -> &Words {
+        self.facts()
+            .words
+            .get_or_init(|| Words::read(self.source(), &self.body().entries))
     }
 
     /// Whether the module's text spells `name` as a word of its own (for
@@ -1468,7 +1564,7 @@ impl<'t> Module<'t> {
     /// sit adjacent to identifiers without whitespace, e.g. `u<.>v`).
     fn spells(&self, name: &str) -> bool {
         match self.words_for(name) {
-            Some(words) => words.has(name),
+            Some(words) => words.has(self.source(), name),
             None if is_word(name) => contains_ident(self.source(), name),
             None => {
                 count_work!("text read", self.source().len());
@@ -1481,7 +1577,10 @@ impl<'t> Module<'t> {
     /// identifiers, substring for operator tokens), in source order.
     fn declarations_spelling(&self, name: &str) -> Vec<DeclEntry> {
         match self.words_for(name) {
-            Some(words) => words.declarations_spelling(name),
+            Some(words) => words
+                .declarations_spelling(self.source(), name)
+                .map(|index| self.body().entries[index].clone())
+                .collect(),
             None => {
                 let source = self.source();
                 let word = is_word(name);
@@ -1506,7 +1605,9 @@ impl<'t> Module<'t> {
     }
 
     fn body(&self) -> &ModuleBody {
-        self.body.get_or_init(|| build_module_body(self.source()))
+        self.facts()
+            .body
+            .get_or_init(|| build_module_body(self.source()))
     }
 
     /// Whether the module declares an alias of a closed record by this name.
@@ -1817,8 +1918,8 @@ impl Import {
 struct LazyStore<'a> {
     project: &'a [SourceModule<'a>],
     package_entries: Vec<(usize, Name, PathBuf)>,
-    package_sources: Vec<OnceCell<Option<Arc<String>>>>,
-    cache: Option<&'a PackageCache>,
+    package_texts: Vec<OnceCell<Option<PackageText>>>,
+    cache: Option<&'a ModuleCache>,
     tree_cache: Option<&'a Mutex<TreeCache>>,
 }
 
@@ -1826,7 +1927,7 @@ impl<'a> LazyStore<'a> {
     fn new(
         project: &'a [SourceModule<'a>],
         package_dirs: &[PathBuf],
-        cache: Option<&'a PackageCache>,
+        cache: Option<&'a ModuleCache>,
         tree_cache: Option<&'a Mutex<TreeCache>>,
     ) -> Self {
         let mut package_entries = Vec::new();
@@ -1865,39 +1966,45 @@ impl<'a> LazyStore<'a> {
                 package_entries.push((package, Name::from(name), path));
             }
         }
-        let package_sources = (0..package_entries.len())
+        let package_texts = (0..package_entries.len())
             .map(|_| OnceCell::new())
             .collect();
         LazyStore {
             project,
             package_entries,
-            package_sources,
+            package_texts,
             cache,
             tree_cache,
         }
     }
 
     fn package_source(&self, idx: usize) -> Option<&str> {
-        self.package_sources[idx]
+        self.package_text(idx).map(|package| &*package.text)
+    }
+
+    fn package_text(&self, idx: usize) -> Option<&PackageText> {
+        self.package_texts[idx]
             .get_or_init(|| {
                 let path = &self.package_entries[idx].2;
                 if let Some(entry) = self
                     .cache
-                    .and_then(|c| c.files.lock().ok()?.get(path).cloned())
+                    .and_then(|c| c.packages.lock().ok()?.get(path).cloned())
                 {
                     return Some(entry);
                 }
                 let raw = std::fs::read_to_string(path).ok()?;
-                let stripped = Arc::new(strip_annotated_package_bodies(&raw));
+                let package = PackageText {
+                    text: strip_annotated_package_bodies(&raw).into(),
+                    facts: Arc::default(),
+                };
                 if let Some(c) = self.cache {
-                    if let Ok(mut guard) = c.files.lock() {
-                        guard.insert(path.clone(), Arc::clone(&stripped));
+                    if let Ok(mut guard) = c.packages.lock() {
+                        guard.insert(path.clone(), package.clone());
                     }
                 }
-                Some(stripped)
+                Some(package)
             })
-            .as_deref()
-            .map(String::as_str)
+            .as_ref()
     }
 }
 
@@ -2380,6 +2487,9 @@ impl<'t> Inference<'t> {
             }) {
                 return Some(DeclTree::Shared(Arc::clone(tree)));
             }
+        }
+        if self.active_trees.contains_key(&m) {
+            // Its declaration is not clean in the whole text
         } else if let (Some(tc), Some(uri), Some(arc)) = (
             self.tree_cache,
             self.modules[m].uri,
@@ -2401,10 +2511,11 @@ impl<'t> Inference<'t> {
         }
         let parsed = parse_decl_span(full, span, expected_kinds);
         let is_clean = parsed.as_ref().is_some_and(|(_, clean)| *clean);
+        let tree = parsed.map(|(tree, _)| tree);
         if !is_clean {
             self.record_failed_decl(m, span);
         }
-        parsed.map(|(tree, _)| tree)
+        tree
     }
 
     fn has_field(&mut self, m: usize) -> bool {
@@ -2468,17 +2579,10 @@ impl<'t> Inference<'t> {
             if !self.is_project(m) {
                 continue;
             }
-            let import_names: Vec<Name> = self.modules[m]
-                .imports()
-                .iter()
-                .map(|i| i.module.clone())
-                .collect();
-            for imp_name in import_names {
-                if let Some(dep) = self.module_named(m, &imp_name) {
-                    if self.is_project(dep) && dep != m && !imports.contains(&dep) {
-                        imports.push(dep);
-                        direct_importers[dep].push(m);
-                    }
+            for &dep in self.imported_by(m).iter().flatten() {
+                if self.is_project(dep) && dep != m && !imports.contains(&dep) {
+                    imports.push(dep);
+                    direct_importers[dep].push(m);
                 }
             }
         }
@@ -2676,22 +2780,15 @@ impl<'t> Inference<'t> {
                 let mut seed_project_mods: Vec<usize> = Vec::new();
                 while let Some(cur) = pkg_queue.pop_front() {
                     let is_proj = self.is_project(cur);
-                    let import_names: Vec<Name> = self.modules[cur]
-                        .imports()
-                        .iter()
-                        .map(|i| i.module.clone())
-                        .collect();
                     let mut direct_pkgs: Vec<usize> = Vec::new();
-                    for imp_name in import_names {
-                        if let Some(dep) = self.module_named(cur, &imp_name) {
-                            if !self.is_project(dep) && dep != cur && !direct_pkgs.contains(&dep) {
-                                direct_pkgs.push(dep);
-                                pkg_importers.entry(dep).or_default().push(cur);
-                                if scanned_pkg_deps.insert(dep) {
-                                    new_pkg_deps.push(dep);
-                                    if pkg_imports_followed.insert(dep) {
-                                        pkg_queue.push_back(dep);
-                                    }
+                    for &dep in self.imported_by(cur).iter().flatten() {
+                        if !self.is_project(dep) && dep != cur && !direct_pkgs.contains(&dep) {
+                            direct_pkgs.push(dep);
+                            pkg_importers.entry(dep).or_default().push(cur);
+                            if scanned_pkg_deps.insert(dep) {
+                                new_pkg_deps.push(dep);
+                                if pkg_imports_followed.insert(dep) {
+                                    pkg_queue.push_back(dep);
                                 }
                             }
                         }
@@ -2893,6 +2990,8 @@ impl<'t> Inference<'t> {
             if !to_check.is_empty() {
                 progress = true;
                 to_check.sort_by(|a, b| self.modules[*a].name.cmp(&self.modules[*b].name));
+                // One module at a time, and of it only what is checked: the trees
+                // of all these modules take more room than all else of a call
                 for m in to_check {
                     self.check_all_module_values(m);
                 }
@@ -2960,7 +3059,7 @@ impl<'t> Inference<'t> {
             }
             for m in std::iter::once(def_m).chain(importers[def_m].iter().copied()) {
                 count_work!("word lookup", self.modules[m].words_now().all.len());
-                for word in self.modules[m].words_now().all() {
+                for word in self.modules[m].words_now().all(self.modules[m].source()) {
                     if let Some(name) = names.get(word) {
                         if let Some(list) = spellers.get_mut(&(def_m, Name::from(*name))) {
                             list.push(m);
@@ -4011,19 +4110,30 @@ impl<'t> Inference<'t> {
         if qualifier.is_none() && visible(module, None) {
             return Some(m);
         }
-        let imports = module.imports();
-        let check = |import: &Import| {
+        let imports = module.imports().iter().zip(self.imported_by(m));
+        let check = |(import, target): (&Import, &Option<usize>)| {
             if qualifier.is_some_and(|q| !import.answers_to(q)) {
                 return None;
             }
-            let target = self.module_named(m, &import.module)?;
+            let target = (*target)?;
             visible(&self.modules[target], Some(import)).then_some(target)
         };
         if last_import_wins {
-            imports.iter().rev().find_map(check)
+            imports.rev().find_map(check)
         } else {
-            imports.iter().find_map(check)
+            imports.into_iter().find_map(check)
         }
+    }
+
+    /// The modules that the imports of `m` name, in their order
+    fn imported_by(&self, m: usize) -> &[Option<usize>] {
+        let module = &self.modules[m];
+        module.imported.get_or_init(|| {
+            let imports = module.imports().iter();
+            imports
+                .map(|import| self.module_named(m, &import.module))
+                .collect()
+        })
     }
 
     /// The module of this name that `m` imports: one of its own package first,
@@ -4249,7 +4359,7 @@ impl<'t> Inference<'t> {
                 Owner::Alias(module, alias) | Owner::Union(module, alias) => {
                     format!("{module}.{alias}")
                 }
-                _ => format!("a type of {}", self.modules[m].name),
+                _ => format!("type of {}", self.modules[m].name),
             };
             self.package_slots.push((slot, place));
         }
@@ -5826,7 +5936,8 @@ fn contains_ident(haystack: &str, needle: &str) -> bool {
 }
 
 /// Whether a variable `name` would clash with a name of the module or of the
-/// declaration that `node` stands in, which Elm does not let one shadow
+/// declaration that `node` stands in, which Elm does not let one shadow, or would
+/// hide a name that is used where the variable is seen, such as an imported function
 fn name_is_taken(node: Node, source: &str, name: &str, module: &Module) -> bool {
     if module.body().values.contains_key(name) {
         return true;
@@ -5838,7 +5949,30 @@ fn name_is_taken(node: Node, source: &str, name: &str, module: &Module) -> bool 
         }
         top = parent;
     }
-    binds_name(top, source, name)
+    binds_name(top, source, name) || uses_name(scope_of_pattern(node), source, name)
+}
+
+/// Where the variables of the pattern that `node` stands in are seen
+fn scope_of_pattern(node: Node) -> Node {
+    let mut scope = node;
+    let mut destructured = false;
+    while let Some(parent) = scope.parent() {
+        destructured |= scope.kind() == "pattern" && parent.kind() == "value_declaration";
+        scope = parent;
+        match scope.kind() {
+            "case_of_branch" | "anonymous_function_expr" | "let_in_expr" => break,
+            "value_declaration" if !destructured => break,
+            _ => {}
+        }
+    }
+    scope
+}
+
+fn uses_name(node: Node, source: &str, name: &str) -> bool {
+    matches!(node.kind(), "value_expr" | "record_base_identifier") && text(node, source) == name
+        || named_children(node)
+            .into_iter()
+            .any(|child| uses_name(child, source, name))
 }
 
 fn binds_name(node: Node, source: &str, name: &str) -> bool {
@@ -6632,6 +6766,51 @@ label request =
     }
 
     #[test]
+    fn a_pattern_variable_that_would_hide_an_imported_function_is_refused() {
+        let main = "module Main exposing (one, two)
+
+import Account exposing (Account)
+import Html exposing (heading)
+
+
+one : Account -> String
+one account =
+    let
+        shown { title } =
+            heading title
+    in
+    shown account
+
+
+two : Account -> String
+two { title } =
+    title
+";
+        let html = "module Html exposing (heading)\n\n\nheading : String -> String\nheading text =\n    text\n";
+        let project = |main: &str| {
+            Project::new(&[
+                ("Account.elm", ACCOUNT),
+                ("Html.elm", html),
+                ("Main.elm", main),
+            ])
+        };
+        let refusal = project(main)
+            .rename("Account.elm", "title", "heading")
+            .unwrap_err();
+        assert!(refusal.contains("already exists"), "{refusal}");
+        // Outside of what the pattern's variable holds the function may be used
+        let apart = main.replace("heading title", "title").replace(
+            "    shown account",
+            "    heading (shown account)",
+        );
+        let renamed = project(&apart)
+            .rename("Account.elm", "title", "heading")
+            .unwrap();
+        let main = text_of(&renamed, "Main.elm");
+        assert!(main.contains("shown { heading } =\n            heading\n"), "{main}");
+    }
+
+    #[test]
     fn a_new_name_that_the_record_has_already_is_refused() {
         let project = Project::new(&[("Account.elm", ACCOUNT)]);
         let refusal = project.rename("Account.elm", "title", "owner").unwrap_err();
@@ -7376,6 +7555,56 @@ show account =
     }
 
     #[test]
+    fn no_tree_is_kept_of_the_modules_that_two_records_of_one_shape_reach() {
+        // They once took more room than all else of the call
+        let bridge = "module Bridge exposing (both)
+
+import Alpha exposing (Alpha)
+import Beta exposing (Beta)
+
+
+both : Alpha -> Beta -> Int
+both x y =
+    x.id + y.id
+";
+        let alias = |name: &str| {
+            format!("module {name} exposing ({name})\n\n\ntype alias {name} =\n    {{ title : String, id : Int }}\n")
+        };
+        let project = Project::new(&[
+            ("Alpha.elm", &alias("Alpha")),
+            ("Beta.elm", &alias("Beta")),
+            ("Bridge.elm", bridge),
+        ]);
+        let texts: Vec<Arc<str>> = project
+            .files
+            .iter()
+            .map(|(_, source, _)| Arc::from(source.as_str()))
+            .collect();
+        let mut modules = project.modules();
+        for (module, text) in modules.iter_mut().zip(&texts) {
+            module.source_arc = Some(text);
+        }
+        let (cache, trees) = (ModuleCache::default(), Mutex::new(TreeCache::default()));
+        let (uri, at) = project.at("Alpha.elm", "title");
+        let kept_after_a_rename = || {
+            let plan = rename_field(
+                &modules,
+                &[project.package_dir.clone()],
+                Some(&cache),
+                Some(&trees),
+                &uri,
+                at,
+                "heading",
+            );
+            assert!(plan.is_some_and(|plan| plan.is_ok()));
+            let kept = trees.lock().unwrap().uris();
+            kept.contains(&"file:///project/src/Bridge.elm".to_string())
+        };
+        assert!(!kept_after_a_rename());
+        assert!(!kept_after_a_rename());
+    }
+
+    #[test]
     fn the_helpers_of_a_module_are_looked_for_in_each_importer_once() {
         // Twice the helpers and the pages once took four times the lookups,
         // one for each helper in each page
@@ -7502,7 +7731,7 @@ show account =
                 assert_eq!(found, expected, "{name} in round {round}");
             }
         }
-        assert!(module.words.get().is_some());
+        assert!(module.facts().words.get().is_some());
     }
 
     #[test]

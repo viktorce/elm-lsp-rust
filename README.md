@@ -18,7 +18,7 @@ For agent-driven setup, point your agent at [docs/agent-install.md](docs/agent-i
 
 ## MCP tools
 
-7 minimal tools (`~688` upfront tokens vs `~6,290` for 22 schemas, `-89.1%`). Refactoring tools auto-locate declarations via tree-sitter AST (`type` disambiguates fields and variants) and pre-warm the server at startup.
+7 minimal tools (`~722` upfront tokens vs `~6,290` for 22 schemas, `-88.5%`). Refactoring tools auto-locate declarations via tree-sitter AST (`type` disambiguates fields and variants) and pre-warm the server at startup.
 
 | Tool | Purpose |
 |---|---|
@@ -53,9 +53,16 @@ node mcp-wrapper/cli.mjs elm_rename_function --help
 
 ## Benchmark
 
-105 paired refactoring sessions (`35` tasks x `3` repeats, `claude-haiku-5-5`, 3 Elm codebases). See [benchmarks/README.md](benchmarks/README.md).
+`main` vs without LSP: 105 paired Claude Code sessions (`35` tasks x `3` repeats, `claude-opus-5-5`, 3 Elm codebases). See [benchmarks/README.md](benchmarks/README.md).
 
-![Baseline vs Latest benchmark](docs/benchmark.png)
+| | Without LSP | `main` | Change |
+|---|---:|---:|---:|
+| Solved | 102 / 105 | 105 / 105 | +3 |
+| API cost | $29.33 | $11.33 | -61% |
+| Session time | 5,613 s | 2,499 s | -55% |
+| Turns | 1,137 | 371 | -67% |
+
+![Claude Code benchmark with Opus, main vs without LSP](docs/benchmark.png)
 
 ## Testing
 

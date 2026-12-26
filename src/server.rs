@@ -396,6 +396,35 @@ impl ElmLanguageServer {
         declared.unwrap_or(("unknown", String::new()))
     }
 
+    /// The declaration that the name at the position means where it is used:
+    /// what kind it is, its name and the file that declares it. `None` for
+    /// what no module of the project declares, or only an Evergreen snapshot.
+    fn declaration_used_at(
+        &self,
+        uri: &Url,
+        position: Position,
+    ) -> Option<(&'static str, String, Url)> {
+        self.with_workspace(|workspace| {
+            let Some((module, name, namespace)) = workspace.target_at(uri, position)? else {
+                return Ok(None);
+            };
+            let kind = match namespace {
+                Namespace::Value => "function",
+                Namespace::Type => "type",
+                Namespace::Constructor if workspace.is_record_alias(&module, &name) => "type",
+                Namespace::Constructor => "variant",
+            };
+            let home = workspace
+                .modules
+                .get(&module)
+                .and_then(|module| Url::from_file_path(&module.path).ok())
+                .filter(|home| !home.path().contains("/Evergreen/"));
+            Ok(home.map(|home| (kind, name, home)))
+        })
+        .ok()
+        .flatten()
+    }
+
     /// The references of the function, the type or the variant that the name
     /// at the position resolves to: the places that its rename changes, and
     /// no namesake. A record alias and its constructor are one name. `None`
@@ -1055,6 +1084,13 @@ impl LanguageServer for ElmLanguageServer {
                         old_name = field_name;
                     }
                 }
+                // Away from the declaration, the name means one of this file or of another
+                let mut home = uri.clone();
+                if kind == "unknown" {
+                    if let Some(used) = self.declaration_used_at(&uri, position) {
+                        (kind, old_name, home) = used;
+                    }
+                }
                 if let Some(wanted) = wanted {
                     if kind != wanted {
                         return Ok(Some(json!({
@@ -1091,7 +1127,7 @@ impl LanguageServer for ElmLanguageServer {
                         Err(e) => Err(e),
                     }
                 } else {
-                    self.rename_symbol(&uri, kind, &old_name, &new_name)
+                    self.rename_symbol(&home, kind, &old_name, &new_name)
                 };
                 Ok(Some(match changes {
                     Ok(Some(changes)) => json!({
@@ -1281,6 +1317,12 @@ impl LanguageServer for ElmLanguageServer {
                     )
                 });
                 Ok(Some(match located {
+                    Some(matches) if matches.is_empty() => {
+                        let elsewhere = self.with_workspace(|workspace| {
+                            Ok(workspace.files_declaring(&name, &kinds, container.as_deref()))
+                        });
+                        json!({ "matches": matches, "elsewhere": elsewhere.unwrap_or_default() })
+                    }
                     Some(matches) => json!({ "matches": matches }),
                     None => json!({ "error": format!("{} is not open", uri) }),
                 }))

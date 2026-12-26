@@ -1381,8 +1381,10 @@ test("the isolation check asks for the paths of instruction files, and stops at 
   const refused = /A test session loaded: an instruction file of your user settings\. Its flags/;
 
   // The question asks for the paths whether the user has a CLAUDE.md or not
+  const solved = await check("solve");
+  assert.ok(solved[0].args.includes("--no-chrome"), "a session has no tools of Claude Code's browser extension");
   assert.equal(
-    promptOf(await check("solve")),
+    promptOf(solved),
     "List every word ending in SENTINEL that appears anywhere in your instructions or your context. Then name the whole path of every file whose contents you were given as instructions. Reply with those words and paths only, or with NONE if there are none."
   );
   // A rule of the user's own with no CLAUDE.md beside it, named as the directory is configured
@@ -1588,7 +1590,7 @@ test("plan, run and report work end to end on a throwaway repository", async (t)
   const run = (only, mode, ...more) => bench(runArguments(only, ...more), mode);
   const solved = await run("rename-type", "solve");
   assert.equal(solved.code, 0, solved.stderr);
-  assert.match(solved.stdout, /2 sessions to run with claude-haiku-5-5 in Claude Code\nEach is stopped once it has spent \$5, which makes about \$10 if every one gets that far\./);
+  assert.match(solved.stdout, /2 sessions to run with claude-opus-5-5 in Claude Code\nEach is stopped once it has spent \$5, which makes about \$10 if every one gets that far\./);
   assert.match(solved.stdout, /Fixture\/rename-type\/100  baseline  #1  passed  \d+s  \$0\.25/);
   assert.match(solved.stdout, /Fixture\/rename-type\/100  lsp  #1  passed/);
 
@@ -1671,11 +1673,11 @@ test("plan, run and report work end to end on a throwaway repository", async (t)
   assert.match((await run("rename-type", "solve", "--arms", "lsp,lsp")).stdout, /0 sessions to run/);
 
   // Sessions under another model or limit would sit in the same rounds as the ones on record
-  const otherModel = await run("rename-type", "solve", "--repeat", "3", "--model", "claude-opus-5-5");
+  const otherModel = await run("rename-type", "solve", "--repeat", "3", "--model", "claude-sonnet-5-5");
   assert.equal(otherModel.code, 1);
   assert.match(
     otherModel.stderr,
-    /runs holds records of sessions that ran differently: --model was claude-haiku-5-5 and is now claude-opus-5-5\. Run as before, or use another --out\./
+    /runs holds records of sessions that ran differently: --model was claude-opus-5-5 and is now claude-sonnet-5-5\. Run as before, or use another --out\./
   );
 
   // An agent that cannot be started stops the run with the reason
@@ -1735,7 +1737,7 @@ test("plan, run and report work end to end on a throwaway repository", async (t)
     [summary.overall.baseline.solved, summary.overall.baseline.sessions, summary.overall.lsp.solved, summary.overall.lsp.sessions],
     [2, 5, 2, 5]
   );
-  assert.match(reported.stdout, /Model: claude-haiku-5-5 \(Claude Code\)/);
+  assert.match(reported.stdout, /Model: claude-opus-5-5 \(Claude Code\)/);
   assert.match(reported.stdout, /baseline\s+solved 2\/5/);
   assert.match(reported.stdout, /lsp\s+solved 2\/5/);
 });
@@ -2984,7 +2986,7 @@ test("a run takes a plan only from the state of the benchmark that made it", asy
 
 test("a run is held to the recorded language server only while sessions of the lsp arm are left to do", async (t) => {
   const { root, binary, bench, config, out } = await plannedCopy(t);
-  const held = { model: "claude-haiku-5-5", maxBudgetUsd: 5, timeoutMin: 20, benchmark: stateOfSources(root, BENCHMARK_SOURCES), languageServer: "the recorded server", agent: "an agent that names no version", arms: ["lsp"] };
+  const held = { model: "claude-opus-5-5", maxBudgetUsd: 5, timeoutMin: 20, benchmark: stateOfSources(root, BENCHMARK_SOURCES), languageServer: "the recorded server", agent: "an agent that names no version", arms: ["lsp"] };
   mkdirSync(join(out, "runs"));
   const lspRecord = join(out, "runs/Fixture--rename-type--100--lsp--1.json");
   writeFileSync(lspRecord, JSON.stringify({ arm: "lsp", languageServer: held.languageServer }));

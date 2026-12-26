@@ -1,5 +1,8 @@
 //! Work that is the same for many items, spread over a few threads.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+
 /// The threads that `in_parallel` starts at most. Parsing a file takes
 /// little time, and each thread holds what it builds until it is taken in.
 const MAX_THREADS: usize = 8;
@@ -11,6 +14,11 @@ const STACK_SIZE: usize = 64 * 1024 * 1024;
 /// `f` of each item, in the order of the items. The items are shared out
 /// over a few threads, and worked out on the calling thread where there is
 /// one item, one core, or the system starts no thread.
+///
+/// A thread takes a few items at a time, so one that is slow or has the
+/// longest files holds up no other. Each starts the next one while items are
+/// left, so there is none to wait for that the system gives a core only after
+/// the work is done, which it does on a busy machine.
 pub fn in_parallel<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
     let threads = std::thread::available_parallelism()
         .map_or(1, |n| n.get())
@@ -19,28 +27,74 @@ pub fn in_parallel<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) ->
     if threads <= 1 {
         return items.iter().map(f).collect();
     }
-    let per_thread = items.len().div_ceil(threads);
-    let f = &f;
+    let work = Work {
+        items,
+        f,
+        at_a_time: (items.len() / (threads * 8)).max(1),
+        next: AtomicUsize::new(0),
+        done: Mutex::new(Vec::with_capacity(items.len())),
+    };
     std::thread::scope(|scope| {
-        let workers: Vec<_> = items
-            .chunks(per_thread)
-            .map(|chunk| {
-                let worker = std::thread::Builder::new()
-                    .stack_size(STACK_SIZE)
-                    .spawn_scoped(scope, move || chunk.iter().map(f).collect::<Vec<_>>());
-                (chunk, worker.ok())
+        if !work.start(scope, threads) {
+            work.run();
+        }
+    });
+    let mut done = work.done.into_inner().unwrap_or_else(|e| e.into_inner());
+    done.sort_unstable_by_key(|(first, _)| *first);
+    done.into_iter().flat_map(|(_, results)| results).collect()
+}
+
+struct Work<'i, T, R, F> {
+    items: &'i [T],
+    f: F,
+    at_a_time: usize,
+    /// The first item that no thread has taken
+    next: AtomicUsize,
+    /// What the threads worked out, each part with the place of its first item
+    done: Mutex<Vec<(usize, Vec<R>)>>,
+}
+
+impl<T: Sync, R: Send, F: Fn(&T) -> R + Sync> Work<'_, T, R, F> {
+    /// Start a thread that works on the items, after it has started the next
+    /// of `threads` where items are left. `false` where the system starts none.
+    fn start<'scope>(
+        &'scope self,
+        scope: &'scope std::thread::Scope<'scope, '_>,
+        threads: usize,
+    ) -> bool {
+        std::thread::Builder::new()
+            .stack_size(STACK_SIZE)
+            .spawn_scoped(scope, move || {
+                let taken = self.take();
+                if threads > 1 && self.next.load(Ordering::Relaxed) < self.items.len() {
+                    self.start(scope, threads - 1);
+                }
+                self.work_on(taken);
+                self.run();
             })
-            .collect();
-        workers
-            .into_iter()
-            .flat_map(|(chunk, worker)| match worker {
-                Some(worker) => worker
-                    .join()
-                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
-                None => chunk.iter().map(f).collect(),
-            })
-            .collect()
-    })
+            .is_ok()
+    }
+
+    /// The place of the next items that no thread has taken
+    fn take(&self) -> usize {
+        self.next.fetch_add(self.at_a_time, Ordering::Relaxed)
+    }
+
+    fn work_on(&self, first: usize) {
+        let Some(items) = self.items.get(first..) else {
+            return;
+        };
+        let results = items.iter().take(self.at_a_time).map(&self.f).collect();
+        let mut done = self.done.lock().unwrap_or_else(|e| e.into_inner());
+        done.push((first, results));
+    }
+
+    /// Work on items until all are taken
+    fn run(&self) {
+        while self.next.load(Ordering::Relaxed) < self.items.len() {
+            self.work_on(self.take());
+        }
+    }
 }
 
 #[cfg(test)]
@@ -56,6 +110,18 @@ mod tests {
             in_parallel(&items, |n| n * 2),
             (0..1000).map(|n| n * 2).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn slow_items_keep_their_places() {
+        let items: Vec<u64> = (0..200).collect();
+        let results = in_parallel(&items, |n| {
+            if n % 37 == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            n + 1
+        });
+        assert_eq!(results, (1..=200).collect::<Vec<u64>>());
     }
 
     #[test]

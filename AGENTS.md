@@ -43,11 +43,15 @@ The suites need `elm` 0.19.1 and `elm-format` on `PATH`, and Node.js 20.4 or new
 - `mcp-wrapper/workspace.mjs` - Finds the Elm project of a file, checks that a path lies in it and writes the edits of a refactoring
 - `mcp-wrapper/errors.mjs` - `ToolError`, a failure that the agent is shown and can act on
 - `mcp-wrapper/harnesses.mjs` - How each harness registers the server, source of `docs/harnesses.md`
-- `benchmarks/` - Claude Code refactoring benchmark (`baseline` vs `lsp`, default `claude-haiku-5-5`, 6 task types, levels `10,50`)
+- `benchmarks/` - Claude Code refactoring benchmark (`baseline` vs `lsp`, default `claude-opus-5-5`, 6 task types, levels `10,50`)
+
+## Benchmarks
+
+Only run benchmarks with Opus.
 
 ## MCP Tool
 
-Seven minimal MCP tools (~688 tokens vs ~6,290 for 22 verbose tools, -89.1%):
+Seven minimal MCP tools (~722 tokens vs ~6,290 for 22 verbose tools, -88.5%):
 - Direct refactoring tools (auto-locate declarations via Rust tree-sitter AST; accept `type` to disambiguate fields/variants): `elm_rename`, `elm_move_function`, `elm_add_variant`, `elm_remove_variant`, `elm_remove_field`.
 - Read-only query tool (`readOnlyHint: true`): `elm_query` accepting `{ action, params }` for `definition`, `references`, `symbols`, `diagnostics`, `code_actions`, `notify_file_changed`, `help` (sole tool exposed under `--read-only`, ~154 tokens).
 - File-writing tool: `elm_edit` accepting `{ action, params }` for `format`, `apply_code_action`, `rename_file`, `move_file`, `erd`, `help`.

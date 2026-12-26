@@ -3,11 +3,11 @@
 //! Contains functions for renaming and moving Elm files, updating module
 //! declarations and imports across the workspace.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use tower_lsp::lsp_types::*;
 
-use super::resolve::{split_qid, Declared, Namespace};
+use super::resolve::{split_qid, Declarations, Declared, Namespace};
 use super::{
     composed, is_module_segment, is_same_file, normalized, FileOperationResult, Workspace,
     LAMDERA_PROTECTED_FILES,
@@ -203,14 +203,21 @@ impl Workspace {
         changes: &mut HashMap<Url, Vec<TextEdit>>,
     ) -> anyhow::Result<usize> {
         let mut files_updated = 0;
+        let renamed = |range: Range| TextEdit {
+            range,
+            new_text: new_module.to_string(),
+        };
         // What the renamed module declares
-        let declared: BTreeMap<String, Declared> = self
-            .parser
-            .parse(home_content)
-            .map(|tree| Declared::of(tree.root_node(), home_content))
-            .map(|own| (old_module.to_string(), own))
-            .into_iter()
-            .collect();
+        let mut declared = Declarations::default();
+        if let Some(tree) = self.parser.parse(home_content) {
+            let own = Declared::of(tree.root_node(), home_content);
+            declared.insert(old_module, own);
+            if !another_goes_by(&header_clauses(&tree), home_content, old_module) {
+                let named = self.named_in_comments(&tree, home_content, old_module);
+                let edits = changes.entry(home.clone()).or_default();
+                edits.extend(named.into_iter().map(renamed));
+            }
+        }
 
         for (module, file_uri) in self.iter_non_evergreen_modules() {
             if &file_uri == home {
@@ -235,11 +242,23 @@ impl Workspace {
                 })
                 .collect();
             for (_, name) in &imports {
-                changes.entry(file_uri.clone()).or_default().push(TextEdit {
-                    range: range_of(*name),
-                    new_text: new_module.to_string(),
-                });
+                let edits = changes.entry(file_uri.clone()).or_default();
+                edits.push(renamed(range_of(*name)));
                 files_updated += 1;
+            }
+            if imports.is_empty() {
+                continue;
+            }
+
+            // "Utils.greet" can also mean another module that the file imports
+            // under the alias Utils. Elm then looks the name up in both, so it
+            // means the renamed module only where that module exposes it. A
+            // comment does not tell, and stays as it is.
+            let shares_its_qualifier = another_goes_by(&header, &content, old_module);
+            if !shares_its_qualifier {
+                let named = self.named_in_comments(&tree, &content, old_module);
+                let edits = changes.entry(file_uri.clone()).or_default();
+                edits.extend(named.into_iter().map(renamed));
             }
 
             // "Utils.greet" means the renamed module only in a file that imports it
@@ -252,17 +271,8 @@ impl Workspace {
                 continue;
             }
 
-            // "Utils.greet" can also mean another module that the file imports
-            // under the alias Utils. Elm then looks the name up in both, so it
-            // means the renamed module only where that module exposes it.
-            let shares_its_qualifier = header.iter().any(|(clause, name)| {
-                clause.kind() == "import_clause"
-                    && import_alias(*clause, &content) == Some(old_module)
-                    && !name.is_some_and(|name| &content[name.byte_range()] == old_module)
-            });
-
-            // The uses come from the parse tree, so a string or a comment that
-            // spells the name is left as it is
+            // The uses come from the parse tree, so a string that spells the name
+            // is left as it is
             let mut pending = vec![tree.root_node()];
             while let Some(node) = pending.pop() {
                 let namespace = match node.kind() {
@@ -290,14 +300,72 @@ impl Workspace {
                 }
                 let start = range_of(node).start;
                 let end = Position::new(start.line, start.character + old_module.len() as u32);
-                changes.entry(file_uri.clone()).or_default().push(TextEdit {
-                    range: Range::new(start, end),
-                    new_text: new_module.to_string(),
-                });
+                let edits = changes.entry(file_uri.clone()).or_default();
+                edits.push(renamed(Range::new(start, end)));
             }
         }
 
         Ok(files_updated)
+    }
+
+    /// The places in the comments of a file that name `module`: in front of a
+    /// name, as in `Utils.greet`, and by itself where it has a dot in it, as
+    /// `Page.Home` has. `Utils` by itself may be a plain word, and
+    /// `Page.Home.Menu` another module.
+    fn named_in_comments(
+        &self,
+        tree: &tree_sitter::Tree,
+        content: &str,
+        module: &str,
+    ) -> Vec<Range> {
+        let in_a_name = |c: char| c.is_alphanumeric() || c == '_';
+        let means_it = |before: &str, after: &str| {
+            if before.ends_with(|c| in_a_name(c) || c == '.') || after.starts_with(in_a_name) {
+                return false;
+            }
+            let length = after
+                .find(|c| !in_a_name(c) && c != '.')
+                .unwrap_or(after.len());
+            let behind = after[..length].trim_end_matches('.');
+            if !behind[behind.len().min(1)..].starts_with(in_a_name) {
+                return module.contains('.');
+            }
+            // The whole of `.Menu.view`, or `.Menu`, can be of a module below this one
+            behind
+                .match_indices('.')
+                .map(|(at, _)| at)
+                .skip(1)
+                .chain([behind.len()])
+                .all(|end| {
+                    !self
+                        .modules
+                        .contains_key(&format!("{module}{}", &behind[..end]))
+                })
+        };
+        let mut places = Vec::new();
+        let mut pending = vec![tree.root_node()];
+        while let Some(node) = pending.pop() {
+            if !matches!(node.kind(), "line_comment" | "block_comment") {
+                let mut cursor = node.walk();
+                pending.extend(node.children(&mut cursor));
+                continue;
+            }
+            let comment = text(node, content);
+            for (at, _) in comment.match_indices(module) {
+                if !means_it(&comment[..at], &comment[at + module.len()..]) {
+                    continue;
+                }
+                let above = &comment[..at];
+                let first = node.start_position();
+                let (row, column) = match above.rfind('\n') {
+                    None => (first.row, first.column + at),
+                    Some(end) => (first.row + above.matches('\n').count(), at - end - 1),
+                };
+                let place = |column: usize| Position::new(row as u32, column as u32);
+                places.push(Range::new(place(column), place(column + module.len())));
+            }
+        }
+        places
     }
 
     /// A package lists the modules it exposes in its elm.json, and the
@@ -431,6 +499,19 @@ fn header_clauses(
         .collect()
 }
 
+/// Whether one of these imports gives another module the name `module` as its alias
+fn another_goes_by(
+    header: &[(tree_sitter::Node, Option<tree_sitter::Node>)],
+    content: &str,
+    module: &str,
+) -> bool {
+    header.iter().any(|(clause, name)| {
+        clause.kind() == "import_clause"
+            && import_alias(*clause, content) == Some(module)
+            && !name.is_some_and(|name| &content[name.byte_range()] == module)
+    })
+}
+
 /// The name of the module that a file declares, and the place of the name
 /// in the file. Columns count bytes.
 fn declared_name(content: &str) -> Option<(String, Range)> {
@@ -507,7 +588,7 @@ mod tests {
         "module Shop.Units.Extra exposing (pad)\n\n\npad : String -> String\npad s =\n    s\n";
 
     #[test]
-    fn test_a_module_rename_leaves_strings_and_comments_as_they_are() {
+    fn test_a_module_rename_takes_comments_along_and_leaves_strings_as_they_are() {
         let main = r#"module Main exposing (main)
 
 import Shop.Units
@@ -558,7 +639,13 @@ main =
                 "        Shop.Measures.Grams n",
             )
             .replace("main : Shop.Units.Weight", "main : Shop.Measures.Weight")
-            .replace("\\n -> Shop.Units.grams n", "\\n -> Shop.Measures.grams n");
+            .replace("\\n -> Shop.Units.grams n", "\\n -> Shop.Measures.grams n")
+            .replace(
+                "spells it: Shop.Units.Weight",
+                "spells it: Shop.Measures.Weight",
+            )
+            .replace("-- Shop.Units.grams", "-- Shop.Measures.grams")
+            .replace("{- Shop.Units.grams 5", "{- Shop.Measures.grams 5");
 
         let renamed = workspace
             .rename_file(&uri_of(&dir, "Shop/Units.elm"), "Measures.elm")

@@ -4,10 +4,13 @@
 //! finding variant usages across the workspace.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 use tower_lsp::lsp_types::*;
 
 use super::move_function::collect_kind;
-use super::resolve::{holder_of, split_qid, variant_names, ModuleUsesOfEach, Namespace, Target};
+use super::resolve::{
+    holder_of, split_qid, variant_names, ModuleUsesOfEach, Namespace, NewName, Target,
+};
 use super::{RemoveVariantResult, VariantUsage, Workspace};
 use crate::parser::{child_of_kind, range_of};
 
@@ -424,6 +427,17 @@ impl Workspace {
             unhandled.extend(mod_unhandled);
         }
 
+        match self.new_variant_conflict(
+            &module.module_name,
+            &existing_variants,
+            new_variant_name,
+            &case_expressions,
+        ) {
+            Ok(None) => {}
+            Ok(Some(reason)) => return super::PrepareAddVariantResult::error(&reason),
+            Err(e) => return super::PrepareAddVariantResult::error(&e.to_string()),
+        }
+
         let cases_needing_branch = case_expressions.iter().filter(|c| !c.has_wildcard).count();
 
         let mut message = format!(
@@ -451,6 +465,61 @@ impl Workspace {
             cases_needing_branch,
             unhandled,
         }
+    }
+
+    /// Why the type cannot take the new variant: a module writes its name for another one
+    /// already, or a new branch would name another one as well. The variants of a type are
+    /// let out together, so the first one tells who sees the new one.
+    fn new_variant_conflict(
+        &self,
+        home: &str,
+        existing: &[String],
+        name: &str,
+        cases: &[super::CaseExpressionInfo],
+    ) -> anyhow::Result<Option<String>> {
+        let Some(sibling) = existing.first() else {
+            return Ok(None);
+        };
+        let declared = self.all_declarations();
+        let namespace = Namespace::Constructor;
+        let new = NewName {
+            module: home,
+            name,
+            namespace,
+            what: "new variant",
+            exposed: self.module_exposes(&declared, home, namespace, sibling),
+            bare_by: &|import| self.import_exposes(&declared, import, namespace, sibling),
+            moves_from: None,
+        };
+        if let Some(reason) = self.new_name_conflict(&declared, &new)? {
+            return Ok(Some(reason));
+        }
+        // A bare name is the module's own before it is an import's
+        for case in cases.iter().filter(|case| case.module_name != home) {
+            let Some(module) = self.modules.get(&case.module_name) else {
+                continue;
+            };
+            let declares_it = declared
+                .get(&case.module_name)
+                .is_some_and(|own| own.has(namespace, name));
+            for pattern in &case.patterns {
+                let qualifier = pattern.qualifier.as_deref();
+                let reason = if declares_it && qualifier.is_none() {
+                    Some(format!(
+                        "{} would name the {} that {} declares",
+                        name, name, case.module_name
+                    ))
+                } else {
+                    self.also_given(&declared, module, home, namespace, name, qualifier)
+                };
+                if let Some(reason) = reason {
+                    let line = Position::new(case.line, 0);
+                    let place = self.place(&module.path, &Range::new(line, line));
+                    return Ok(Some(format!("in the case at {} {}", place, reason)));
+                }
+            }
+        }
+        Ok(None)
     }
 
     /// Find the position where new imports should be inserted in a file:
@@ -491,10 +560,15 @@ impl Workspace {
         }
     }
 
-    /// A file's text and its parse tree
-    fn read_and_parse(&self, uri: &Url) -> Option<(String, tree_sitter::Tree)> {
+    /// A file's text, as the disk has it, and its parse tree
+    fn read_and_parse(&self, uri: &Url) -> Option<(String, Arc<tree_sitter::Tree>)> {
         let content = self.read_file_content(uri)?;
-        let tree = self.parser.parse(&content)?;
+        let indexed = self.source_arc(uri.as_str());
+        let tree = if indexed.is_some_and(|source| *source == *content) {
+            self.parse_uri(uri.as_str())?.0
+        } else {
+            Arc::new(self.parser.parse(&content)?)
+        };
         Some((content, tree))
     }
 
@@ -544,7 +618,7 @@ impl Workspace {
             if br.len() != prep.cases_needing_branch {
                 return Ok(super::AddVariantResult::error_with_info(
                     &format!(
-                        "Wrong number of branches: got {} but exactly {} case expression(s) need branches. Use elm_prepare_add_variant to see which cases need code.",
+                        "Wrong number of branches: got {} but exactly {} case expression(s) need branches. Leave branches out to get Debug.todo in each of them, or pass one entry per case.",
                         br.len(),
                         prep.cases_needing_branch
                     ),
