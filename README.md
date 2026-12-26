@@ -53,9 +53,16 @@ node mcp-wrapper/cli.mjs elm_rename_function --help
 
 ## Benchmark
 
-105 paired refactoring sessions (`35` tasks x `3` repeats, `claude-opus-5-5`, 3 Elm codebases). See [benchmarks/README.md](benchmarks/README.md).
+`main` vs without LSP: 105 paired Claude Code sessions (`35` tasks x `3` repeats, `claude-opus-5-5`, 3 Elm codebases). See [benchmarks/README.md](benchmarks/README.md).
 
-![Claude Code without and with elm-lsp-rust](docs/benchmark.png)
+| | Without LSP | `main` | Change |
+|---|---:|---:|---:|
+| Solved | 102 / 105 | 105 / 105 | +3 |
+| API cost | $29.33 | $11.33 | -61% |
+| Session time | 5,613 s | 2,499 s | -55% |
+| Turns | 1,137 | 371 | -67% |
+
+![Claude Code benchmark with Opus, main vs without LSP](docs/benchmark.png)
 
 ## Testing
 
